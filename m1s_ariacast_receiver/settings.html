@@ -49,7 +49,7 @@ main{margin-top:14px}h1{font-size:24px}p{font-size:14px}
 </style>
 <main>
 <h1>Playere M1S Cast</h1>
-<p>Schimbă numele din aplicație sau debifează „Activ” ca să blochezi redarea pe un player.<br>
+<p>Un hub debifat este ascuns în aplicație. La redarea pe grup, AriaCast îl scoate temporar și îl pune la loc după oprire doar dacă era în grup.<br>
 Lasă câmpurile de entități goale pentru detectare automată. Pentru alegere manuală, selectează din listă sau scrie ID-ul din HA, de exemplu <strong>media_player.baie</strong> și <strong>switch.grup_baie</strong>. Aceste setări se aplică doar în AriaCast.</p>
 <div id="rows"></div>
 <footer>
@@ -115,7 +115,9 @@ function binding(line,row,key,title,options,auto,prefix){
 function render(){
   const blocked=fields.filter(f=>f.row.selected&&!f.check.checked).map(f=>f.row.label);
   el('warning').textContent=blocked.length&&fields[0].check.checked?
-    'Grupul nu poate porni cât timp include un hub debifat. Verifică selecția din HA pentru '+blocked.join(', ')+'.':'';
+    fields.some(f=>f.row.selected&&f.check.checked)?
+      'La redarea pe grup vor fi excluse temporar huburile debifate ('+blocked.join(', ')+').':
+      'Nu a rămas niciun hub activ în grup. Bifează cel puțin unul pentru redarea pe grup.':'';
   let invalid=false;
   for(const f of fields){
     f.input.disabled=pending;f.check.disabled=pending;

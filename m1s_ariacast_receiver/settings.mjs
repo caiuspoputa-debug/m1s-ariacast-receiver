@@ -28,16 +28,22 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
   const title=(id,defaultName)=>rules.get(id)?.name || defaultName;
   const groupSwitch=entry=>rules.get('hub:'+entry)?.groupSwitch||'';
   const playerEntity=entry=>rules.get('hub:'+entry)?.playerEntity||'';
-  function groupBlocked(state) {
-    if (!active('group')) return true;
-    if (![...rules.values()].some(r=>!r.active)) return false;
+  // null means the group cannot run. An array names only the selected
+  // switches that a group cast must temporarily release.
+  function groupExclusions(state) {
+    if (!active('group')) return null;
+    if (![...rules.values()].some(r=>!r.active)) return [];
     const a=state.attributes??{};
     const members=Object.entries(a.member_diagnostics_by_entry_id??{});
-    if (!Array.isArray(a.selected_hubs)) return true;
-    return a.selected_hubs.some(label=>{
+    const excluded=[];
+    if (!Array.isArray(a.selected_hubs)||new Set(a.selected_hubs).size!==a.selected_hubs.length)return null;
+    for(const label of a.selected_hubs){
       const match=members.filter(([,m])=>m?.name && m.host && m.name+'@'+m.host===label);
-      return match.length!==1 || !active('hub:'+match[0][0]);
-    });
+      if(match.length!==1)return null;
+      const entry=match[0][0];
+      if(!active('hub:'+entry))excluded.push({entry,label});
+    }
+    return excluded.length===a.selected_hubs.length?null:excluded;
   }
   const server=createServer(async (req,res)=>{
     const reply=(code,data)=>{
@@ -103,7 +109,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
       return reply(200,{revision});
     } catch {return reply(503,{error:'unavailable'});}
   });
-  return {active,title,groupBlocked,groupSwitch,playerEntity,
+  return {active,title,groupExclusions,groupSwitch,playerEntity,
     listen:()=>new Promise((resolve,reject)=>{
       server.once('error',reject);
       server.listen(port,bind,()=>resolve(server.address().port));

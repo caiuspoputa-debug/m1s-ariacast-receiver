@@ -19,7 +19,7 @@ const TAKEOVER_TTL_MS = 90000;
 const memberLabel = m => m.name + '@' + m.host;
 
 // Only skip an offline or priority receiver when both HA diagnostics agree.
-// Group playback leaves membership switches to the integration.
+// The receiver additionally isolates unchecked members before group playback.
 function groupPlan(state) {
   const a = state.attributes ?? {};
   const selected = a.selected_hubs;
@@ -232,7 +232,15 @@ export function createReceiver(options, { api, log = console.log, editor, member
     invalidate:()=>{takeoverOffer=null;startOffer=null;restartOffer=null;log('M1S player settings saved');}
   });
   const enabled=entry=>settings?.active('hub:'+entry)!==false;
-  const blocked=c=>c.kind==='group' ? !!settings?.groupBlocked(c.state) : !enabled(c.entry) ||
+  const exclusions=state=>settings?settings.groupExclusions(state):[];
+  function groupBlocked(state,playing=false){
+    const omit=exclusions(state);
+    if(!omit)return true;
+    if(!omit.length)return false;
+    if(playing)return true;
+    return !groupPlan(state)?.eligible.some(label=>!omit.some(x=>x.label===label));
+  }
+  const blocked=c=>c.kind==='group' ? groupBlocked(c.state,session?.entity===groupTarget&&session.requested) : !enabled(c.entry) ||
     (membership.waiting(c.entry) && session?.lease?.entry!==c.entry);
 
   // Resolve by HA config entry, independent of room names, aliases and IPs.
@@ -396,6 +404,21 @@ export function createReceiver(options, { api, log = console.log, editor, member
   // A higher remembered volume can only be *lowered* for a fresh M1S Cast
   // request from a permitted phone. Never use these limits for play_media.
   const inspectLimits = {max_start_volume: 1};
+  async function exclusionPlan(state,entries){
+    const omit=exclusions(state);
+    if(!omit)return null;
+    if(!omit.length)return [];
+    entries??=Object.entries(await registry());
+    const plan=[];
+    for(const {entry,label} of omit){
+      const ids=entries.filter(([id,e])=>e===entry&&validEntity(id)&&id!==groupTarget);
+      if(ids.length!==1)return null;
+      const item=await membership.inspectExclusion(ids[0][0],entry,label,state);
+      if(!item)return null;
+      plan.push(item);
+    }
+    return plan.sort((a,b)=>a.entry.localeCompare(b.entry));
+  }
   async function startSnapshot(c) {
     if (!allowed(c, null, inspectLimits)) return null;
     const a = c.state.attributes;
@@ -421,14 +444,18 @@ export function createReceiver(options, { api, log = console.log, editor, member
     // Never use HA's broadcast gain command to lower a protected member.
     if (plan.skipped.length && snapshot.volume > maxVolume) return null;
     const entries = Object.entries(await registry()).filter(([id]) => id !== groupTarget && validEntity(id));
+    snapshot.exclusions=await exclusionPlan(c.state,entries);
+    if(!snapshot.exclusions)return null;
+    const eligible=plan.eligible.filter(label=>!snapshot.exclusions.some(item=>item.label===label));
+    if(!eligible.length)return null;
     for (const [entry, m] of Object.entries(a.member_diagnostics_by_entry_id)) {
       const label = memberLabel(m);
-      if (!plan.eligible.includes(label)) continue;
+      if (!eligible.includes(label)) continue;
       const found = entries.filter(([,id]) => id === entry);
       if (found.length !== 1 || !['idle','waiting_for_sync'].includes(m.state)) return null;
       snapshot.members.push({entity:found[0][0], entry, label});
     }
-    if (!sameMembers(snapshot.members.map(m => m.label), plan.eligible)) return null;
+    if (!sameMembers(snapshot.members.map(m => m.label), eligible)) return null;
     snapshot.members.sort((x,y) => x.entry.localeCompare(y.entry));
     const states = await Promise.all(snapshot.members.map(m => getState(m.entity)));
     for (const [index, state] of states.entries()) {
@@ -442,7 +469,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
   // A raw client cannot reduce a volume or skip verification of a partial
   // group by omitting the app header.
   async function rawGroupReady(c) {
-    if (c.kind !== 'group' || !groupPlan(c.state)?.skipped.length) return true;
+    if (c.kind !== 'group' || (!groupPlan(c.state)?.skipped.length && !exclusions(c.state)?.length)) return true;
     const snapshot = await startSnapshot(c);
     return !!snapshot && !reduction(snapshot);
   }
@@ -511,11 +538,24 @@ export function createReceiver(options, { api, log = console.log, editor, member
       }
     }
     if (!s.muxer || !graceful) s.response?.destroy();
-    if (s.lease || s.detaching) {
+    if (s.lease || s.detaching || s.groupLeases?.length || s.cancelGroup) {
       // Keep the reservation until the switch transaction and any delayed
       // play_media have settled. A second phone must not race the return.
       s.cleanup=(async()=>{
         await s.startTask;
+        if(s.groupLeases?.length||s.cancelGroup){
+          // A disconnect can arrive while HA is starting playback. Never
+          // stop the former radio or a replacement stream to restore hubs.
+          try{
+            if(s.requested&&!s.stopSent&&own(s,await context(groupTarget))&&own(s,await context(groupTarget))){
+              s.stopSent=true;
+              await api('/services/media_player/media_stop',{entity_id:groupTarget});
+            }
+          }finally{
+            for(const r of s.groupLeases??[])await membership.restore(r);
+          }
+          return;
+        }
         if(!s.lease)return;
         await membership.restore(s.lease,s.stopSent ? null : async observed=>{
           if(!s.requested||s.stopSent||!own(s,observed))return false;
@@ -562,6 +602,44 @@ export function createReceiver(options, { api, log = console.log, editor, member
     }
   }
 
+  // Only after PCM and authorization. Keep one receipt per hub, even when
+  // a later switch fails or the sender leaves while HA is responding.
+  async function isolateGroup(s,before,plan){
+    if(!plan)return null;
+    if(!plan.length)return before;
+    const original=before.state.attributes;
+    let remaining=[...original.selected_hubs];
+    const valid=state=>{
+      const a=state.attributes;
+      return current(s)&&!s.detached&&(!s.startOffer||Date.now()<=s.startOffer.expires)&&
+        state.state===before.state.state&&a.media_intent_generation===original.media_intent_generation&&
+        a.media_content_id===original.media_content_id&&a.volume_level===original.volume_level&&
+        sameMembers(a.selected_hubs,remaining)&&
+        allowed({kind:'group',state},s.authority,s.startOffer?inspectLimits:options);
+    };
+    if(!valid(before.state)||!sameMembers(exclusions(before.state).map(x=>x.label),plan.map(x=>x.label)))return null;
+    s.groupLeases=[];
+    s.detaching=true;
+    try{
+      for(const item of plan){
+        const c=await context(item.entity,item.entry);
+        if(!valid(c.group)||enabled(item.entry))return null;
+        const after=await membership.detach(s,c,next=>valid(next.group),item);
+        if(!after)return null;
+        remaining=remaining.filter(label=>label!==item.label);
+        // The authorized radio has not changed. Adjust only the membership
+        // change just acknowledged by HA, never accept a new source.
+        if(s.authority)s.authority={...s.authority,members:remaining,
+          eligible:s.authority.eligible.filter(label=>label!==item.label)};
+        if(!valid(after.group))return null;
+      }
+      await delay(300);
+      if(!await membership.verifyExclusions(s))return null;
+      const latest=await context(groupTarget);
+      return valid(latest.state)&&!exclusions(latest.state).length?latest:null;
+    }finally{s.detaching=false;}
+  }
+
   async function prepareVolume(s) {
     const offer = s.startOffer;
     const read = async () => {
@@ -572,8 +650,14 @@ export function createReceiver(options, { api, log = console.log, editor, member
     };
     const matches = data => data && isDeepStrictEqual(data.snapshot, offer.snapshot);
     if (!matches(await read())) return null;
-    const latest = await read();
+    let latest = await read();
     if (!matches(latest)) return null;
+    if(latest.snapshot.exclusions?.length){
+      const before=latest.snapshot;
+      if(!await isolateGroup(s,latest.c,before.exclusions))return null;
+      latest=await read();
+      if(!latest||!isDeepStrictEqual(latest.snapshot,{...before,exclusions:[]}))return null;
+    }
     const change = reduction(latest.snapshot);
     if (!change) return latest.c;
     log('Lowering remembered volume before playback on ' + s.entity + ' to ' + change.volume_level);
@@ -671,8 +755,21 @@ export function createReceiver(options, { api, log = console.log, editor, member
           return finish(s,'individual group detach not confirmed',true);
       }
       if (latest.kind==='group') {
+        if(!s.startOffer){
+          const omit=s.authority?.exclusions??await exclusionPlan(latest.state);
+          if(!omit)return finish(s,'group exclusion unavailable',true);
+          if(omit.length){
+            latest=await isolateGroup(s,latest,omit);
+            if(!current(s)||s.detached)return;
+            if(!latest||(!s.authority&&!await rawGroupReady(latest)))
+              return finish(s,'group exclusion not confirmed',true);
+          }
+        }
+        if(!current(s)||s.detached)return;
+        if(groupBlocked(latest.state,true)||!allowed(latest,s.authority))
+          return finish(s,'group changed before playback',true);
         const plan=groupPlan(latest.state);
-        log('Starting group: eligible='+plan.eligible.length+' skipped='+plan.skipped.length+
+        log('Starting group: eligible='+plan.eligible.length+' excluded='+(s.groupLeases?.length??0)+' skipped='+plan.skipped.length+
           ' priority='+latest.state.attributes.priority_sound_hubs.length);
       }
       s.generation = generation(latest);
@@ -689,6 +786,10 @@ export function createReceiver(options, { api, log = console.log, editor, member
       const state = await confirmPlayback(s,latest);
       if (!current(s)) return;
       if (!state) return finish(s, 'ownership not confirmed', true);
+      if(state.kind==='group'&&blocked(state)){
+        s.cancelGroup=true;
+        return finish(s,'excluded hub rejoined before confirmation',true);
+      }
       s.confirmed = true;
       needsPreflight = false;
       s.volume = state.state.attributes?.volume_level;
@@ -744,7 +845,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
       // Android 0.3.7 reserves the first position for the central group.
       // Never promote an individual into that slot if the group is disabled.
       const center={...player(group,'group'),player_id:'group:'+groupTarget};
-      if (settings?.groupBlocked(group)) Object.assign(center,{name:'Grup inactiv',state:'unavailable',volume:null});
+      if (groupBlocked(group)) Object.assign(center,{name:'Grup inactiv',state:'unavailable',volume:null});
       return json(res,200,{receiver_id:receiverId,receiver_name:name,players:[center,...individuals]});
     } catch { return json(res,503,{status:'ha_unavailable'}); }
   }
@@ -813,6 +914,10 @@ export function createReceiver(options, { api, log = console.log, editor, member
         : individualTakeover(c,options);
       if (takeoverEnabled && proposal) {
         await membership.inspect(c);
+        if(c.kind==='group'){
+          proposal.exclusions=await exclusionPlan(state);
+          if(!proposal.exclusions)return reply(409,'target_unavailable',{reason:'group_switch'});
+        }
         if(stopping||session||Date.now()<cooldown)return reply(409,'receiver_busy');
         takeoverOffer = {
           token: randomUUID(), ip: peer(req), expires: Date.now() + TAKEOVER_TTL_MS,
@@ -835,9 +940,9 @@ export function createReceiver(options, { api, log = console.log, editor, member
         permitRestart();
         const change = reduction(snapshot);
         const details=change ? {start_volume_limit:change.volume_level} : {};
-        if (snapshot.skipped?.length) {
+        if (snapshot.skipped?.length || snapshot.exclusions?.length) {
           details.eligible_count=snapshot.members.length;
-          details.skipped_count=snapshot.skipped.length;
+          details.skipped_count=snapshot.skipped.length+snapshot.exclusions.length;
         }
         return reply(200, 'available', details);
       }

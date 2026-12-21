@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.14
+
+- Keep MP Group available when an individual player is unchecked in the web editor. After receiving audio, temporarily remove only unchecked members that HA had selected. Confirm their exclusion before startup gain changes and playback.
+- Restore only changes made by this session after a verified stop. Handle partial failure, disconnection and restart, and respect manual switch changes, priority sounds and new sources. The group still needs at least one eligible member.
+
 ## 0.2.13
 
 - Add an optional media player entity field next to each hub's group switch. Keep automatic discovery for a single registered player and let the administrator resolve multiple candidates explicitly.

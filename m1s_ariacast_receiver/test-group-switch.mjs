@@ -31,5 +31,5 @@ export function groupSwitch(g,entry,id='switch.room_include_in_m1s_media_group')
     if(hooks.changed)await hooks.changed(on);
     return [receipt];
   }
-  return {id,sw,calls,hooks,change,service};
+  return {id,entry,sw,calls,hooks,change,service};
 }
