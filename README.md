@@ -1,8 +1,10 @@
+<img src="m1s_ariacast_receiver/icon.png" width="80" alt="M1S Cast">
+
 # M1S AriaCast Receiver
 
-Experimental independent Home Assistant add-on for streaming Android audio over AriaCast to the Aqara M1S Media Group. Version 0.1.0 is a development preview validated with a simulated Home Assistant endpoint and FFmpeg on a PC. Actual Android, HA Supervisor image build, and physical M1S playback remain to be verified.
+Independent Home Assistant add-on for streaming Android audio via AriaCast to an individual Aqara M1S player or the M1S Media Group. See the [configuration guide](m1s_ariacast_receiver/DOCS.md) for volume limits and playback protection.
 
-Add this repository to the Home Assistant app store:
+Add this repository to the Home Assistant app store.
 
 https://github.com/caiuspoputa-debug/m1s-ariacast-receiver
 

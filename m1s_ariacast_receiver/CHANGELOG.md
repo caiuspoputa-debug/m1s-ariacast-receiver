@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8
+
+- Start the same free player again after exiting M1S Cast, even if its remembered volume exceeds the startup cap. Require the configured sender, a fresh matching preflight, incoming PCM and a verified volume reduction before playback.
+- Check selected group members individually and keep quiet levels from being raised at startup. Keep live source replacement subject to explicit approval and the existing volume limit.
+- Handle a lost sender during startup or a stream timeout without leaving an owned source behind. Add the gold M1S Cast icon and logo.
+
 ## 0.2.7
 
 - Recognize the same expired group while HA is retrying prefill, with zero streamed sequence, no ready members, and all selected members waiting. Never permanently lock the receiver for a rejected request before issuing a playback command.

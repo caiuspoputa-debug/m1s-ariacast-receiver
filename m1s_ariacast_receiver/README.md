@@ -1,3 +1,3 @@
 # M1S AriaCast Receiver
 
-Experimental receiver for Android PCM audio via AriaCast. It presents a single configurable destination and streams through FFmpeg to M1S Media Group. Read the Documentation tab for configuration, safety limits, and test status.
+Stream audio from M1S Cast on Android to an individual Aqara M1S player or the M1S Media Group. Read the Documentation tab for configuration, startup volume limits and source protection.
