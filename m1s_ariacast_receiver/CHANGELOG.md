@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.15
+
+- Add a persistent Home Assistant notification for confirmed M1S player and group switch assignment problems. It identifies each affected hub, the field, the saved ID when available, and the reason. A verified alternative is shown when possible.
+- Recheck changes before notifying, update a single alert, and clear it automatically after recovery. Keep notifications independent of Android and the audio session.
+
 ## 0.2.14
 
 - Keep MP Group available when an individual player is unchecked in the web editor. After receiving audio, temporarily remove only unchecked members that HA had selected. Confirm their exclusion before startup gain changes and playback.

@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { createSettings, validEntity } from './settings.mjs';
+import { createAssignmentAlerts } from './assignment-alerts.mjs';
 import { createMembership, groupSwitchOptions, GroupSwitchError } from './membership.mjs';
 
 const FRAME_BYTES = 3840;
@@ -180,7 +181,7 @@ function individualMatches(context, authority, options) {
     context.entry === authority.entry;
 }
 
-export function createReceiver(options, { api, log = console.log, editor, membershipPath } = {}) {
+export function createReceiver(options, { api, log = console.log, editor, membershipPath, alerts } = {}) {
   const { target_entity: groupTarget, receiver_name: name, stream_host: host,
     sender_ip: sender, max_start_volume: maxVolume } = options;
   const maxControlVolume = options.max_control_volume ?? 0.1;
@@ -228,8 +229,16 @@ export function createReceiver(options, { api, log = console.log, editor, member
   }
   const getState = entity => api('/states/' + entity);
   const settings=editor && createSettings(editor,{
-    catalog, busy:()=>!!session||!!recovery||stopping,
-    invalidate:()=>{takeoverOffer=null;startOffer=null;restartOffer=null;log('M1S player settings saved');}
+    catalog:async()=>(await readCatalog()).rows, busy:()=>!!session||!!recovery||stopping,
+    invalidate:()=>{
+      takeoverOffer=null;startOffer=null;restartOffer=null;
+      log('M1S player settings saved');
+      assignmentAlerts?.changed();
+    }
+  });
+  const assignmentAlerts=settings&&createAssignmentAlerts({
+    api,settings,log,read:readCatalog,paused:()=>!!(stopping||recovery||session?.starting||
+      session?.cleanup||session?.userStopping),...alerts
   });
   const enabled=entry=>settings?.active('hub:'+entry)!==false;
   const exclusions=state=>settings?settings.groupExclusions(state):[];
@@ -266,7 +275,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
     }
     return bindings;
   }
-  async function catalog() {
+  async function readCatalog() {
     const [entries,states]=await Promise.all([registeredEntities(),api('/states')]);
     const bindings=playerBindings(entries);
     const byId=new Map(states.map(s=>[s.entity_id,s]));
@@ -289,7 +298,8 @@ export function createReceiver(options, { api, log = console.log, editor, member
       return {id:'hub:'+entry,entity,players,autoPlayer,host:m.host,label:label||m.host,status,selected:a.selected_hubs.includes(memberLabel(m)),
         ...groupSwitchOptions(entries,entry,byId),returnPending:membership.waiting(entry)};
     }).sort((x,y)=>x.label.localeCompare(y.label,'ro'));
-    return [{id:'group',entity:groupTarget,label:'Grup M1S',status:a.selected_hubs.length+' huburi selectate în HA'},...rows];
+    rows.unshift({id:'group',entity:groupTarget,label:'Grup M1S',status:a.selected_hubs.length+' huburi selectate în HA'});
+    return {rows,entries,byId,members:a.member_diagnostics_by_entry_id};
   }
   async function registeredEntities() {
     return api('/template', {template:
@@ -1198,11 +1208,13 @@ export function createReceiver(options, { api, log = console.log, editor, member
       });
     } catch (error) { http.close(); throw error; }
     log('AriaCast listening on ' + host + ':' + http.address().port);
+    assignmentAlerts?.start();
     return {tcp:http.address().port, udp:udp.address().port, admin};
   }
   function close() {
     stopping = true;
     clearInterval(recoveryTimer);
+    assignmentAlerts?.close();
     settings?.close();
     if (session) finish(session, 'receiver shutdown');
     for (const ws of socketServer.clients) ws.terminate();
@@ -1238,6 +1250,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     return response.json();
   }
   const receiver = createReceiver(options, { api, editor:{path:'/data/m1s-players.json'},
+    alerts:{path:'/data/m1s-assignment-alert'},
     membershipPath:'/data/m1s-detached.json' });
   await receiver.listen();
   for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => receiver.close());

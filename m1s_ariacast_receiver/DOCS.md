@@ -41,6 +41,14 @@ To pick a switch manually, select it from the suggestions or type its full entit
 
 Only group switches registered under the same Aqara M1S integration entry as the player are eligible. Automatic selection recognizes the standard entity ID or the original Include in M1S Media Group name with the speaker-multiple icon. A manually selected switch must still have a recognizable group ID, name or icon. A missing or reassigned manual ID blocks individual startup on a selected member until corrected. Check that the switch is enabled in HA and use **Reîncarcă** after changing HA entities. Saving the form never toggles a switch.
 
+### Automatic assignment warnings
+
+While the add-on is running, check **Notifications** in Home Assistant for **M1S AriaCast · Verifică entitățile**. The first check starts about 10 seconds after startup. AriaCast checks again after saving settings and about once a minute. Changes require a second reading 15 seconds later. The monitor works with the Android app closed.
+
+One [persistent notification](https://www.home-assistant.io/integrations/persistent_notification/) groups problems by hub. It shows the room, local address, affected field and problem. A moved ID can identify the other hub. A missing, ambiguous or incompatible player, an unrecognized membership switch or a switch state inconsistent with MP Group can trigger the warning. Different display names are fine. Open **M1S Cast**, check the IDs for those hubs and save the corrections. The notification updates when the confirmed problem list changes and clears once the checks succeed.
+
+Offline or priority-sound hubs and switches under temporary AriaCast control are skipped during the affected checks. Unchecked hubs still selected in HA are checked because they may need to leave MP Group. An unchecked hub already outside the group is ignored. The monitor reads the registry and HA states. It never changes player settings, membership, volume or playback. It sends no Android push messages.
+
 ## M1S Cast destinations and volume
 
 Use the player selector in M1S Cast to choose MP Group or one individual M1S speaker. The receiver discovers members from the integration registration and the group diagnostics. For a selected member of a playing group, explicit approval allows the integration to detach only that member and retain the other group receivers. For the selected individual already playing another source, approval is bound to that individual source. Other sources and priority audio remain protected. The group destination follows the original group checks.
@@ -71,4 +79,4 @@ An explicit stop, sender disconnect or timeout releases playback only after owne
 
 ## Local regression tests
 
-With Node and FFmpeg installed, run `npm ci`, `node test.mjs`, `node test-destinations.mjs`, `node test-safe-start.mjs` and `node test-transfer.mjs`. These tests use a simulated HA endpoint and local network sockets.
+With Node and FFmpeg installed, run `npm ci`, `node test.mjs`, `node test-destinations.mjs`, `node test-safe-start.mjs`, `node test-transfer.mjs` and `node test-assignment-alerts.mjs`. These tests use a simulated HA endpoint and local network sockets.
