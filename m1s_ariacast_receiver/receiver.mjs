@@ -197,12 +197,14 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     return state.state === 'buffering' && a.transport === 'clocked_shared_pcm_timeline' &&
       a.last_failure === 'group has no aligned receiver after prefill' &&
       Number.isInteger(a.watchdog_restart_attempts) && a.watchdog_restart_attempts >= 0 &&
-      a.stream_sequence === 0 && a.source_rebuffering === false &&
-      ['active_hubs','ready_hubs','individual_hubs','priority_sound_hubs','offline_hubs']
+      a.stream_sequence === 0 &&
+      Array.isArray(a.active_hubs) && Array.isArray(a.selected_hubs) &&
+      a.active_hubs.every(hub=>a.selected_hubs.includes(hub)) &&
+      ['ready_hubs','individual_hubs','priority_sound_hubs','offline_hubs']
         .every(key=>Array.isArray(a[key]) && !a[key].length) &&
       Array.isArray(a.selected_hubs) && a.selected_hubs.length>0 &&
       sameMembers(a.selected_hubs,a.waiting_for_sync) &&
-      Object.values(a.member_diagnostics_by_entry_id ?? {}).filter(m=>m.state==='waiting_for_sync').length>=a.selected_hubs.length &&
+      Object.values(a.member_diagnostics_by_entry_id ?? {}).filter(m=>m.state==='waiting_for_sync' && m.ready_for_fanout!==true).length>=a.selected_hubs.length &&
       Number.isInteger(a.media_intent_generation) &&
       Number.isFinite(a.volume_level) && a.volume_level>=0 && a.volume_level<=options.max_start_volume &&
       expiredUrl(a.media_content_id);
@@ -285,13 +287,13 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     try {
       const first = await context(s.entity);
       if (!current(s)) return;
-      if (!allowed(first, s.authority)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
+      if (!allowed(first, s.authority)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', false);
       let latest = await context(s.entity,first.entry);
       if (!current(s)) return;
       if (!allowed(latest, s.authority) || generation(first) !== generation(latest) ||
           ((expiredIndividual(first) || first.kind==="group" && expiredGroup(first.state)) && first.state.attributes.media_content_id !== latest.state.attributes.media_content_id) ||
           (individualAfterExpiredGroup(first) && (first.group.attributes.media_content_id !== latest.group.attributes.media_content_id || first.group.attributes.media_intent_generation !== latest.group.attributes.media_intent_generation)))
-        return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', !s.authority);
+        return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', false);
       if (expiredIndividual(latest) || latest.kind==="group" && expiredGroup(latest.state)) log("Recovering expired AriaCast source on " + s.entity);
       if(individualAfterExpiredGroup(latest)){
         log("Releasing expired AriaCast group before " + s.entity);

@@ -250,3 +250,20 @@ await scenario('sender disconnect cleans only owned individual and permits repea
   assert.equal((await t.availability()).status,'available');
   assert.deepEqual(t.calls.map(c=>c.path),['/services/media_player/play_media','/services/media_player/media_stop']);
 });
+await scenario('recover expired group while HA is retrying prefill',async t=>{
+  expiredGroup(t);t.g.attributes.source_rebuffering=true;t.g.attributes.active_hubs=['A','B'];
+  t.g.attributes.member_diagnostics_by_entry_id.a.ready_for_fanout=false;
+  t.g.attributes.member_diagnostics_by_entry_id.b.ready_for_fanout=false;
+  assert.equal((await t.request('/availability?target='+group)).status,'available');
+  assert.equal((await t.availability()).status,'available');
+  const {ws,key}=await t.connect(null,group);ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  await t.command(key,{action:'stop'});
+});
+await scenario('stale URL with ready or foreign group member is protected',async t=>{
+  expiredGroup(t);t.g.attributes.active_hubs=['A','foreign'];
+  assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
+  expiredGroup(t);t.g.attributes.ready_hubs=['A'];
+  assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
+  assert.equal(t.calls.length,0);
+});

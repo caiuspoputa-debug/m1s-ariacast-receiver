@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7
+
+- Recognize the same expired group while HA is retrying prefill, with zero streamed sequence, no ready members, and all selected members waiting. Never permanently lock the receiver for a rejected request before issuing a playback command.
+
 ## 0.2.6
 
 - Recover the verified expired AriaCast group after Home Assistant resets its watchdog attempt counter to zero. All source, membership and safety checks remain required.
