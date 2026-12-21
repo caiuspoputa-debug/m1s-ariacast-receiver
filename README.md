@@ -6,7 +6,7 @@ Independent Home Assistant add-on for streaming Android audio via AriaCast to an
 
 ## M1S Cast for Android
 
-**[Download M1S Cast 0.3.10 (APK)](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/download/android-v0.3.10/M1S-Cast-0.3.10.apk)** · Android 10 or later · [Release notes](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/tag/android-v0.3.10) · [SHA-256](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/download/android-v0.3.10/M1S-Cast-0.3.10.apk.sha256)
+**[Download M1S Cast 0.3.11 (APK)](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/download/android-v0.3.11/M1S-Cast-0.3.11.apk)** · Android 10 or later · [Release notes](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/tag/android-v0.3.11) · [SHA-256](https://github.com/caiuspoputa-debug/m1s-ariacast-receiver/releases/download/android-v0.3.11/M1S-Cast-0.3.11.apk.sha256)
 
 Install the APK on your phone or tablet. Connect to the same Wi-Fi network as your receiver, then select AUTO or enter the Home Assistant LAN address in M1S Cast. If you configured `sender_ip`, use the authorized device.
 
