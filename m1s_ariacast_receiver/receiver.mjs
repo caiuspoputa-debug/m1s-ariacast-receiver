@@ -3,7 +3,7 @@ import { createSocket } from 'node:dgram';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 
@@ -126,6 +126,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   const { target_entity: groupTarget, receiver_name: name, stream_host: host,
     sender_ip: sender, max_start_volume: maxVolume } = options;
   const maxControlVolume = options.max_control_volume ?? 0.1;
+  const receiverId = options.receiver_id ?? randomUUID();
   if (isIP(host) !== 4 || (sender && isIP(sender) !== 4) ||
       !validEntity(groupTarget) ||
       !Number.isFinite(maxControlVolume) || maxControlVolume < 0 || maxControlVolume > 1 ||
@@ -143,7 +144,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   let takeoverOffer = null;
   const takeoverEnabled = Boolean(sender) && options.allow_takeover !== false;
   const peer = req => req.socket.remoteAddress?.replace(/^::ffff:/, '');
-  const permitted = ip => sender ? ip === sender : ip?.startsWith(host.split('.').slice(0, 3).join('.') + '.');
+  const sameLan = ip => isIP(ip ?? '') === 4 && ip.startsWith(host.split('.').slice(0, 3).join('.') + '.');
+  const permitted = ip => sender ? ip === sender : sameLan(ip);
   const current = s => session === s && !s.closed && !stopping;
   const getState = entity => api('/states/' + entity);
   async function registry() {
@@ -298,11 +300,11 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         const state = byId.get(entity);
         if (entity !== groupTarget && validEntity(entity) && state && individualContract(state) &&
             group.attributes.member_diagnostics_by_entry_id?.[entry])
-          individuals.push({...player(state),in_active_group:group.state === "playing" &&
+          individuals.push({...player(state),player_id:"hub:"+entry,in_active_group:group.state === "playing" &&
             group.attributes.member_diagnostics_by_entry_id[entry].state === "playing_group"});
       }
       individuals.sort((a,b)=>a.name.localeCompare(b.name));
-      return json(res,200,{players:[player(group),...individuals]});
+      return json(res,200,{receiver_id:receiverId,receiver_name:name,players:[{...player(group),player_id:"group:"+groupTarget},...individuals]});
     } catch { return json(res,503,{status:'ha_unavailable'}); }
   }
 
@@ -516,8 +518,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     });
   });
   udp.on('message', (data, from) => {
-    if (!locked && permitted(from.address) && data.toString().trim() === 'DISCOVER_AUDIOCAST')
-      udp.send(JSON.stringify({server_name:name, ip:host, port:http.address().port,
+    if (!locked && (permitted(from.address) || sameLan(from.address)) && data.toString().trim() === 'DISCOVER_AUDIOCAST')
+      udp.send(JSON.stringify({server_name:name, receiver_id:receiverId, receiver_type:"m1s_ariacast_receiver", ip:host, port:http.address().port,
         samplerate:48000, channels:2}), from.port, from.address);
   });
   async function listen() {
@@ -543,6 +545,18 @@ export function createReceiver(options, { api, log = console.log } = {}) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const options = JSON.parse(readFileSync('/data/options.json','utf8'));
+  const identityPath = '/data/receiver-id';
+  try {
+    options.receiver_id = readFileSync(identityPath,'utf8').trim();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const generated = randomUUID();
+    try { writeFileSync(identityPath,generated,{flag:'wx',mode:0o600}); }
+    catch (writeError) { if (writeError.code !== 'EEXIST') throw writeError; }
+    options.receiver_id = readFileSync(identityPath,'utf8').trim();
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(options.receiver_id))
+    throw Error('Invalid persisted receiver identity');
   const token = process.env.SUPERVISOR_TOKEN;
   if (!token) throw Error('Missing Supervisor token');
   async function api(path, body) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4
+
+- Advertise a persistent receiver identity during discovery and expose stable router IDs in the player list for per-HA display preferences.
+
 ## 0.2.3
 
 - Report live group membership from the verified router diagnostics in the player list for the Gold Edition connection lines.
