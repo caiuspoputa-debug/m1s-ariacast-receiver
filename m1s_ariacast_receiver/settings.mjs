@@ -4,10 +4,12 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { isSwitchId } from './membership.mjs';
 
 const page = readFileSync(new URL('./settings.html',import.meta.url));
+export const validEntity=id=>typeof id==='string' && /^media_player\.[a-z0-9_]{1,242}$/.test(id);
 const valid = r => r && typeof r.id==='string' && /^(group|hub:[a-zA-Z0-9_-]{1,128})$/.test(r.id) &&
   typeof r.active==='boolean' && typeof r.name==='string' && r.name.length<=48 &&
   !/[\x00-\x1f\x7f]/.test(r.name) &&
-  (r.groupSwitch===undefined || r.id!=='group' && (r.groupSwitch===''||isSwitchId(r.groupSwitch)));
+  (r.groupSwitch===undefined || r.id!=='group' && (r.groupSwitch===''||isSwitchId(r.groupSwitch))) &&
+  (r.playerEntity===undefined || r.id!=='group' && (r.playerEntity===''||validEntity(r.playerEntity)));
 
 // Separate Home Assistant ingress listener. Never expose the editor on the
 // audio port or trust a forwarded address supplied by a LAN client.
@@ -25,6 +27,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
   const active=id=>rules.get(id)?.active!==false;
   const title=(id,defaultName)=>rules.get(id)?.name || defaultName;
   const groupSwitch=entry=>rules.get('hub:'+entry)?.groupSwitch||'';
+  const playerEntity=entry=>rules.get('hub:'+entry)?.playerEntity||'';
   function groupBlocked(state) {
     if (!active('group')) return true;
     if (![...rules.values()].some(r=>!r.active)) return false;
@@ -55,6 +58,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
     try {
       if(req.method==='GET'){
         const rows=(await catalog()).map(row=>({...row,active:active(row.id),name:title(row.id,''),
+          playerEntity:row.id==='group'?undefined:rules.get(row.id)?.playerEntity||'',
           groupSwitch:row.id==='group'?undefined:rules.get(row.id)?.groupSwitch||''}));
         return reply(200,{revision,rows,busy:busy()});
       }
@@ -73,17 +77,23 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
       if(req.headers['x-m1s-revision']!==revision||updates.some(r=>!rows.has(r.id)))return reply(409,{error:'reload'});
       if(busy())return reply(409,{error:'busy'});
       const next=new Map(rules);
-      for(const {id,name,active,groupSwitch} of updates){
+      for(const {id,name,active,groupSwitch,playerEntity} of updates){
         const row=rows.get(id);
         const previous=rules.get(id)?.groupSwitch||'';
         const chosen=groupSwitch??previous;
-        if(chosen!==previous){
-          if(row.returnPending)return reply(409,{error:'pending',id});
-          if(chosen && (!row.entity || !row.switches.some(s=>s.id===chosen&&s.available)))
-            return reply(400,{error:'switch',id});
+        const oldPlayer=rules.get(id)?.playerEntity||'';
+        const player=playerEntity??oldPlayer;
+        if(row.returnPending&&(player!==oldPlayer||chosen!==previous))return reply(409,{error:'pending',id});
+        if(player!==oldPlayer && player && !row.players.some(p=>p.id===player&&p.available))
+          return reply(400,{error:'player',id});
+        if(chosen!==previous && chosen){
+          if(!row.players.some(p=>p.id===(player||row.autoPlayer)&&p.available))
+            return reply(400,{error:'player',id});
+          if(!row.switches.some(s=>s.id===chosen&&s.available))return reply(400,{error:'switch',id});
         }
-        if(active&&!name.trim()&&!chosen)next.delete(id);
-        else next.set(id,{id,name:name.trim(),active,...(chosen?{groupSwitch:chosen}:{})});
+        if(active&&!name.trim()&&!chosen&&!player)next.delete(id);
+        else next.set(id,{id,name:name.trim(),active,...(chosen?{groupSwitch:chosen}:{}),
+          ...(player?{playerEntity:player}:{})});
       }
       writeFileSync(path+'.new',JSON.stringify([...next.values()]),{mode:0o600});
       renameSync(path+'.new',path);
@@ -93,7 +103,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
       return reply(200,{revision});
     } catch {return reply(503,{error:'unavailable'});}
   });
-  return {active,title,groupBlocked,groupSwitch,
+  return {active,title,groupBlocked,groupSwitch,playerEntity,
     listen:()=>new Promise((resolve,reject)=>{
       server.once('error',reject);
       server.listen(port,bind,()=>resolve(server.address().port));

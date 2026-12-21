@@ -12,7 +12,9 @@ main{width:min(1180px,94%);margin:24px auto 0}
 h1{font-size:27px;font-weight:600;letter-spacing:-.7px;margin:0}
 p{color:var(--sub);margin:5px 0 19px}
 #rows{background:var(--card);border-radius:11px;border:1px solid var(--line);overflow:hidden}
-.row{display:grid;grid-template-columns:minmax(0,.92fr) minmax(0,.88fr) minmax(0,1.3fr) 76px;gap:20px;align-items:center;padding:16px 20px}
+.row{display:grid;grid-template-columns:minmax(0,.88fr) repeat(2,minmax(0,1.15fr)) 76px;gap:18px;align-items:center;padding:16px 20px}
+.identity{display:grid;min-width:0;gap:6px}
+.row.group>.field{grid-column:2/4}
 .row+.row{border-top:1px solid var(--line)}
 .row:has(input:not(:checked)[type=checkbox]){background:var(--fill)}
 b,code,small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -20,10 +22,11 @@ b{font-weight:600}code,small{font-size:13px;color:var(--sub);margin-top:3px}smal
 .field{display:flex;align-items:center;background:var(--fill);border:1px solid var(--line);border-radius:7px;overflow:hidden}
 .field:focus-within{outline:2px solid var(--accent)}
 .field span{font-weight:650;padding:0 12px}
-.switch{display:grid;min-width:0;gap:4px;font-size:13px;font-weight:600}
-.switch .field input{font:14px/1.5 ui-monospace,monospace;border-left:0}
-.switch small{font-weight:400;margin:0;white-space:normal;overflow-wrap:anywhere}
-.switch small.warn{color:var(--notice)}
+.binding{display:grid;min-width:0;gap:5px;font-size:13px;font-weight:600}
+.binding .field input{font:14px/1.5 ui-monospace,monospace;border-left:0}
+.binding small{font-weight:400;margin:0;white-space:normal;overflow-wrap:anywhere}
+.binding small.warn{color:var(--notice)}
+.binding:has([aria-invalid=true]) .field{border-color:var(--notice)}
 input,button{font:inherit;color:inherit}
 input[type=text]{min-width:0;width:100%;padding:11px;border:0;border-left:1px solid var(--line);background:var(--card);outline:none}
 .check{display:flex;grid-column:4;align-items:center;gap:7px;cursor:pointer;min-height:44px;font-weight:500}
@@ -39,14 +42,15 @@ button:disabled{opacity:.55;cursor:default}
 @media(max-width:920px){
 main{margin-top:14px}h1{font-size:24px}p{font-size:14px}
 .row{grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:14px}
-.row>.field,.switch{grid-column:1/-1}.check{grid-row:1;grid-column:2}
+.row.group>.field,.binding,.identity>.field{grid-column:1/-1}.check{grid-row:1;grid-column:2;align-self:start}
+.identity{display:contents}.identity>div{grid-column:1;grid-row:1}
 .actions{flex-wrap:wrap}#note:not(:empty){width:100%}footer{padding-bottom:max(12px,env(safe-area-inset-bottom))}
 }
 </style>
 <main>
 <h1>Playere M1S Cast</h1>
 <p>Schimbă numele din aplicație sau debifează „Activ” ca să blochezi redarea pe un player.<br>
-Lasă comutatorul de grup necompletat pentru detectare automată. Poți alege din listă sau scrie ID-ul din HA, de exemplu <strong>switch.grup_baie</strong>.</p>
+Lasă câmpurile de entități goale pentru detectare automată. Pentru alegere manuală, selectează din listă sau scrie ID-ul din HA, de exemplu <strong>media_player.baie</strong> și <strong>switch.grup_baie</strong>. Aceste setări se aplică doar în AriaCast.</p>
 <div id="rows"></div>
 <footer>
 <div id="warning" role="alert"></div>
@@ -62,32 +66,51 @@ const el=id=>document.getElementById(id);
 let revision,fields=[],pending=false;
 const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(cls)n.className=cls;return n};
 const note=(text,error=false)=>{el('note').textContent=text;el('note').className=error?'error':''};
-function switchValue({row,control}){
-  if(!control)return undefined;
+function bindingValue(field){
+  if(!field)return undefined;
+  const {control,options,prefix}=field;
   const value=control.value.trim();
   if(!value)return '';
-  const exact=row.switches.find(s=>s.id===value||s.id==='switch.'+value);
+  const exact=options.find(s=>s.id===value||s.id===prefix+value);
   if(exact)return exact.id;
-  const names=row.switches.filter(s=>s.name===value);
+  const names=options.filter(s=>s.name===value);
   return names.length===1?names[0].id:value;
 }
 const changes=()=>fields.filter(f=>f.input.value.trim()!==f.row.name || f.check.checked!==f.row.active ||
-  switchValue(f)!==f.row.groupSwitch);
-function switchHint(f){
-  const {row,control,hint}=f;
-  const value=switchValue(f);
-  const match=row.switches.find(s=>s.id===(value||row.autoSwitch));
-  const invalid=!!value && value!==row.groupSwitch && !match?.available;
+  bindingValue(f.player)!==f.row.playerEntity || bindingValue(f.toggle)!==f.row.groupSwitch);
+function bindingHint(row,field){
+  const {control,hint,options,auto,key}=field;
+  const isPlayer=key==='playerEntity';
+  const value=bindingValue(field);
+  const match=options.find(s=>s.id===(value||auto));
+  const invalid=!!value && value!==row[key] && !match?.available;
+  control.disabled=pending||row.returnPending;
   control.title=match?.id||'';
   control.setAttribute('aria-invalid',String(invalid));
   hint.className=!match?.available?'warn':'';
   hint.textContent=row.returnPending?'Se așteaptă revenirea în grup.':
-    !match&&value?'Comutatorul nu este recunoscut pentru acest hub.':
-    !match&&row.switches.length?'Alege comutatorul acestui hub.':
-    !match?'Niciun comutator de grup identificat.':
-    !match.available?'Comutator indisponibil în HA.':
-    value?'Manual · '+match.id:'Detectat automat';
+    !match&&value?'ID nerecunoscut pentru acest hub.':
+    !match&&options.length?'Alege o entitate din listă.':
+    !match?(isPlayer?'Niciun player M1S identificat.':'Niciun comutator de grup identificat.'):
+    !match.available?'Entitate indisponibilă în HA.':
+    value?'Alegere manuală':'Detectat automat';
   return invalid;
+}
+function binding(line,row,key,title,options,auto,prefix){
+  const wrap=node('label','','binding'),box=node('span','','field');
+  const control=node('input'),list=node('datalist'),hint=node('small');
+  const uid=key+'-'+fields.length;
+  list.id='choices-'+uid;hint.id='hint-'+uid;
+  control.type='text';control.autocomplete='off';control.spellcheck=false;control.autocapitalize='none';
+  control.setAttribute('list',list.id);control.setAttribute('aria-describedby',hint.id);
+  control.setAttribute('aria-label',title+' pentru '+row.label);
+  control.placeholder=auto||'Automat';control.value=row[key];
+  for(const s of options){
+    const option=node('option');option.value=s.id;option.label=s.name||s.id;
+    option.disabled=!s.available;list.append(option);
+  }
+  box.append(control);wrap.append(title,box,list,hint);line.append(wrap);
+  return {control,hint,options,auto,key,prefix};
 }
 function render(){
   const blocked=fields.filter(f=>f.row.selected&&!f.check.checked).map(f=>f.row.label);
@@ -96,9 +119,9 @@ function render(){
   let invalid=false;
   for(const f of fields){
     f.input.disabled=pending;f.check.disabled=pending;
-    if(f.control){
-      f.control.disabled=pending||f.row.returnPending||!f.row.entity;
-      if(switchHint(f))invalid=true;
+    if(f.player){
+      if(bindingHint(f.row,f.player))invalid=true;
+      if(bindingHint(f.row,f.toggle))invalid=true;
     }
   }
   el('save').disabled=pending||invalid||!changes().length;
@@ -106,36 +129,32 @@ function render(){
 }
 function display(row){
   const line=node('div','','row'),info=node('div');
-  const id=node('code',row.entity||row.host);id.title=id.textContent;
-  info.append(node('b',row.label),id,node('small',row.status+(row.selected?' · în grup':'')));
+  const heading=node('b',row.label);
+  heading.title=row.label;
+  info.append(heading);
+  if(row.id==='group')info.append(node('code',row.entity));
+  const status=node('small',row.status+(row.selected?' · în grup':'')+(row.host?' · '+row.host:''));
+  status.title=status.textContent;info.append(status);
   const field=node('label','','field'),input=node('input');input.type='text';input.maxLength=48;
   input.placeholder=row.label;input.value=row.name;input.setAttribute('aria-label','Nume pentru '+row.label);
   field.append(node('span','MP'),input);
   const toggle=node('label','','check'),check=node('input');check.type='checkbox';check.checked=row.active;
   check.setAttribute('aria-label',row.label+' activ');toggle.append(check,'Activ');
-  line.append(info,field);
   const f={row,input,check};
-  if(row.id!=='group'){
-    const wrap=node('label','','switch'),box=node('span','','field');
-    const control=node('input'),list=node('datalist'),hint=node('small');
-    list.id='choices-'+fields.length;hint.id='hint-'+fields.length;
-    control.type='text';control.autocomplete='off';control.spellcheck=false;control.autocapitalize='none';
-    control.setAttribute('list',list.id);control.setAttribute('aria-describedby',hint.id);
-    control.setAttribute('aria-label','Comutator de grup pentru '+row.label);
-    control.placeholder=row.autoSwitch||'Automat';control.value=row.groupSwitch;
-    for(const s of row.switches){
-      const option=node('option');option.value=s.id;option.label=s.name||s.id;
-      option.disabled=!s.available;list.append(option);
-    }
-    box.append(control);wrap.append('Comutator de grup',box,list,hint);line.append(wrap);
-    Object.assign(f,{control,hint});
+  if(row.id==='group'){
+    line.className='row group';line.append(info,field);
+  }else{
+    const identity=node('div','','identity');
+    identity.append(info,field);line.append(identity);
+    f.player=binding(line,row,'playerEntity','Entitate media player',row.players,row.autoPlayer,'media_player.');
+    f.toggle=binding(line,row,'groupSwitch','Comutator de grup',row.switches,row.autoSwitch,'switch.');
   }
   line.append(toggle);el('rows').append(line);
   fields.push(f);
   input.oninput=check.onchange=()=>{note(changes().length?'Modificări nesalvate':'');render()};
-  if(f.control)f.control.oninput=input.oninput;
+  if(f.player)f.player.control.oninput=f.toggle.control.oninput=input.oninput;
 }
-async function load(){
+async function load(saved=false){
   if(changes().length&&!confirm('Renunți la modificările nesalvate?'))return;
   pending=true;render();
   try{
@@ -143,30 +162,32 @@ async function load(){
     if(!response.ok)throw Error();
     const data=await response.json();revision=data.revision;
     fields=[];el('rows').replaceChildren();data.rows.forEach(display);
-    note(data.busy?'Poți salva după ce se termină transmisia.':'');
-  }catch{note('Nu am putut citi playerele din HA. Reîncarcă pagina.',true)}
+    note(saved?'Salvat. Actualizează lista din M1S Cast.':data.busy?'Poți salva după ce se termină transmisia.':'');
+  }catch{note(saved?'Salvat. Reîncarcă pagina pentru a verifica lista.':'Nu am putut citi playerele din HA. Reîncarcă pagina.',true)}
   finally{pending=false;render()}
 }
-el('reload').onclick=load;
+el('reload').onclick=()=>load();
 el('save').onclick=async()=>{
   const edited=changes();
   if(pending||!edited.length)return;
   pending=true;render();note('Se salvează…');
   try{
     const response=await fetch('./settings',{method:'POST',headers:{'Content-Type':'application/json','X-M1S-Revision':revision},
-      body:JSON.stringify(edited.map(f=>({id:f.row.id,name:f.input.value.trim(),active:f.check.checked,groupSwitch:switchValue(f)})))});
+      body:JSON.stringify(edited.map(f=>({id:f.row.id,name:f.input.value.trim(),active:f.check.checked,
+        playerEntity:bindingValue(f.player),groupSwitch:bindingValue(f.toggle)})))});
     const result=await response.json();
     if(result.error==='busy')return note('Oprește transmisia Cast înainte de salvare.',true);
     if(result.error==='pending')return note('Așteaptă revenirea hubului în grup, apoi reîncarcă pagina.',true);
+    if(result.error==='player')return note('Verifică entitatea media player pentru '+fields.find(f=>f.row.id===result.id).row.label+'. Reîncarcă lista.',true);
     if(result.error==='switch')return note('Verifică în HA comutatorul pentru '+fields.find(f=>f.row.id===result.id).row.label+'. Reîncarcă lista.',true);
     if(result.error==='reload')return note('Lista s-a schimbat. Reîncarcă pagina.',true);
     if(!response.ok)throw Error();
     revision=result.revision;
     for(const f of edited){
       f.row.name=f.input.value=f.input.value.trim();f.row.active=f.check.checked;
-      if(f.control)f.row.groupSwitch=f.control.value=switchValue(f);
+      if(f.player)for(const field of [f.player,f.toggle])f.row[field.key]=field.control.value=bindingValue(field);
     }
-    note('Salvat. Actualizează lista din M1S Cast.');
+    await load(true);
   }catch{note('Salvarea nu a fost confirmată. Reîncarcă pagina.',true)}
   finally{pending=false;render()}
 };

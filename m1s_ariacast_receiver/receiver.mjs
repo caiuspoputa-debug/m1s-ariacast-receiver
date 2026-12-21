@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
-import { createSettings } from './settings.mjs';
+import { createSettings, validEntity } from './settings.mjs';
 import { createMembership, groupSwitchOptions, GroupSwitchError } from './membership.mjs';
 
 const FRAME_BYTES = 3840;
@@ -111,9 +111,7 @@ function matchesTakeover(state, authority, options) {
     sameMembers(groupPlan(state).eligible, authority.eligible);
 }
 
-function validEntity(entity) {
-  return typeof entity === 'string' && /^media_player\.[a-z0-9_]+$/.test(entity);
-}
+class PlayerMappingError extends Error {}
 
 function individualContract(state) {
   const a = state.attributes ?? {};
@@ -236,28 +234,64 @@ export function createReceiver(options, { api, log = console.log, editor, member
   const enabled=entry=>settings?.active('hub:'+entry)!==false;
   const blocked=c=>c.kind==='group' ? !!settings?.groupBlocked(c.state) : !enabled(c.entry) ||
     (membership.waiting(c.entry) && session?.lease?.entry!==c.entry);
+
+  // Resolve by HA config entry, independent of room names, aliases and IPs.
+  // Keep the full set for editing, but expose a single verified ID per hub
+  // to discovery, direct playback, membership checks and group volume.
+  function playerBindings(entries) {
+    const bindings=new Map(),claimed=new Map();
+    for(const entry of new Set(Object.values(entries))){
+      if(typeof entry!=='string'||!entry)continue;
+      const manual=settings?.playerEntity(entry)||'';
+      bindings.set(entry,{ids:[],manual});
+      if(manual)claimed.set(manual,entry);
+    }
+    for(const [id,entry] of Object.entries(entries)){
+      if(id===groupTarget || !validEntity(id) || !bindings.has(entry))continue;
+      if(claimed.has(id)&&claimed.get(id)!==entry)continue;
+      bindings.get(entry).ids.push(id);
+    }
+    for(const binding of bindings.values()){
+      const {ids,manual}=binding;
+      binding.autoPlayer=ids.length===1?ids[0]:'';
+      binding.entity=manual?(ids.includes(manual)?manual:''):binding.autoPlayer;
+    }
+    return bindings;
+  }
   async function catalog() {
-    const [entries,states]=await Promise.all([registry(),api('/states')]);
+    const [entries,states]=await Promise.all([registeredEntities(),api('/states')]);
+    const bindings=playerBindings(entries);
     const byId=new Map(states.map(s=>[s.entity_id,s]));
     const group=byId.get(groupTarget);
     const a=group?.attributes;
     if(a?.transport!=='clocked_shared_pcm_timeline'||!Array.isArray(a.selected_hubs)||!a.member_diagnostics_by_entry_id)
       throw Error('M1S unavailable');
     const rows=Object.entries(a.member_diagnostics_by_entry_id).map(([entry,m])=>{
-      const entity=Object.keys(entries).find(id=>validEntity(id)&&id!==groupTarget&&entries[id]===entry);
+      const {entity='',ids=[],autoPlayer=''}=bindings.get(entry)??{};
+      const players=ids.map(id=>{
+        const p=byId.get(id);
+        return {id,name:p?.attributes?.friendly_name||id,available:!!p&&individualContract(p)&&
+          ['idle','playing','paused','buffering'].includes(p.state)};
+      });
       const state=byId.get(entity);
       const label=state && state.attributes?.friendly_name ? displayName(state) : m.name;
       const status=m.state==='playing_sound'?'Sunet prioritar':m.state==='offline'?'Indisponibil':
-        !state?'Fără player în HA':!playableHub(state,m)?'Indisponibil':
+        !entity&&ids.length?'Alege entitatea':!state?'Fără player în HA':!playableHub(state,m)?'Indisponibil':
         m.state==='playing_individual'||m.state==='playing_group'?'În redare':'Disponibil';
-      return {id:'hub:'+entry,entity,host:m.host,label:label||m.host,status,selected:a.selected_hubs.includes(memberLabel(m)),
+      return {id:'hub:'+entry,entity,players,autoPlayer,host:m.host,label:label||m.host,status,selected:a.selected_hubs.includes(memberLabel(m)),
         ...groupSwitchOptions(entries,entry,byId),returnPending:membership.waiting(entry)};
     }).sort((x,y)=>x.label.localeCompare(y.label,'ro'));
     return [{id:'group',entity:groupTarget,label:'Grup M1S',status:a.selected_hubs.length+' huburi selectate în HA'},...rows];
   }
-  async function registry() {
+  async function registeredEntities() {
     return api('/template', {template:
       "{% set ns = namespace(items=[]) %}{% for e in integration_entities('aqara_m1s_zigbee_router') if e.startswith('media_player.') or e.startswith('switch.') %}{% set ns.items = ns.items + [[e, config_entry_id(e)]] %}{% endfor %}{{ dict(ns.items) | to_json }}"});
+  }
+  async function registry() {
+    const entries=await registeredEntities();
+    const bindings=playerBindings(entries);
+    return Object.fromEntries(Object.entries(entries).filter(([id,entry])=>
+      !validEntity(id)||id===groupTarget||bindings.get(entry)?.entity===id));
   }
   // An excluded player's diagnostic can remain playing_individual after
   // Stop. Only clear our own expired, stopped streams in this local view.
@@ -295,14 +329,16 @@ export function createReceiver(options, { api, log = console.log, editor, member
   async function context(entity, entry = null) {
     if (!validEntity(entity)) throw Error('Invalid destination');
     if (entity === groupTarget) return {kind:'group', entity, state:await checkedGroup()};
-    if (!entry) {
+    if (!entry || settings?.playerEntity(entry)) {
       const entries = await registry();
+      if(!entries?.[entity] || (entry && entries[entity]!==entry))
+        throw new PlayerMappingError('Check M1S player assignment for '+entity);
       entry = entries?.[entity];
     }
     if (typeof entry !== 'string' || !entry) throw Error('Destination is not an M1S integration player');
     const [state, group] = await Promise.all([getState(entity), getState(groupTarget)]);
     const member = group.attributes?.member_diagnostics_by_entry_id?.[entry];
-    if (!individualContract(state) || group.attributes?.transport !== 'clocked_shared_pcm_timeline' || !member)
+    if (state?.entity_id!==entity || !individualContract(state) || group.attributes?.transport !== 'clocked_shared_pcm_timeline' || !member)
       throw Error('Destination membership could not be verified');
     return {kind:'individual', entity, entry, state, group, member};
   }
@@ -824,6 +860,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
       return reply(200, 'available');
     } catch (error) {
       log('Availability check failed: ' + error.message);
+      if(error instanceof PlayerMappingError)return reply(409,'target_unavailable',{reason:'player_entity'});
       if(error instanceof GroupSwitchError)return reply(409,'target_unavailable',{reason:'group_switch'});
       return reply(503, 'ha_unavailable');
     }

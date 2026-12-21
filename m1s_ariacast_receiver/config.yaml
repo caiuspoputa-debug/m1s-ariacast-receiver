@@ -1,5 +1,5 @@
 name: "M1S AriaCast Receiver"
-version: "0.2.12"
+version: "0.2.13"
 slug: "m1s_ariacast_receiver"
 description: "Independent experimental AriaCast PCM receiver for M1S Media Group"
 arch:

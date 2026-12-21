@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.13
+
+- Add an optional media player entity field next to each hub's group switch. Keep automatic discovery for a single registered player and let the administrator resolve multiple candidates explicitly.
+- Verify each assignment against the hub's M1S integration entry. Reject stale or foreign destinations, use the selected entity for individual playback and per-member volume, and preserve existing names, exclusions and group switches.
+
 ## 0.2.12
 
 - Add an optional group switch field for each individual hub in the M1S Cast web editor. The receiver can also detect renamed group switches using the M1S integration entry, original switch name and icon.

@@ -13,13 +13,21 @@ Development preview for Aqara M1S Zigbee Router integration 0.37.43 and its MP G
 
 Keep UDP 12888 and TCP 12889 inside the trusted LAN.
 
-## Names, exclusions and group switches
+## Names, exclusions and entity assignments
 
 Open the add-on web UI in Home Assistant. The editor uses [Supervisor ingress](https://contributors.home-assistant.io/apps/guides/ingress/) and is separate from the audio API. The MP badge identifies media players. Enter the desired name, or clear the field for the HA name. Save while no cast is connected, then refresh the Android list. A local alias already set in Android overrides the shared name until cleared on that device.
 
 Uncheck **Activ** to hide an individual and reject playback on it, even from a cached list. Preferences are stored in the add-on data directory by HA integration entry. The group stays in the center of the Android 0.3.7 selector. If the group is disabled or HA still selects a disabled member, the center shows **Grup inactiv** and the receiver refuses group playback. Changing the checkbox does not edit HA membership. An external membership change during a cast can race the periodic check. For a permanent exclusion from all group audio remove the hub from the HA group as well.
 
 Offline, unavailable and priority-sound destinations disappear from the Android list until available. For a temporary offline or priority state, the HA integration can play on its remaining eligible members and rejoin a recovered hub. The receiver checks the reported membership and refuses ambiguous states. Partial group volume applies only to verified active receivers, so the HA master level can differ from the app. A high master volume on a partial group prevents startup because lowering the master would also affect protected members.
+
+### Individual media player entities
+
+In the add-on web UI, find the hub and its **Entitate media player** field. Leave it empty to follow a single registered M1S player automatically, even if its HA entity ID changes. If more than one candidate exists, choose the correct player from the list. You can also type a full ID such as **media_player.terasa**, the short ID **terasa** or an exact unique HA display name. Choose **Salvează** while no cast is connected and refresh the Android list. The individual player and group switch may have completely different names.
+
+AriaCast stores a manual assignment by hub. It only accepts a compatible media player registered under that same M1S integration entry. An invalid or missing manual ID keeps that individual player out of the Android list until corrected. Clear the manual field and save to return to automatic selection. If no compatible player is listed, check that its entity is enabled in HA, then use **Reîncarcă**. Recreating a hub in HA can change its integration entry and require a new mapping.
+
+This setting only selects an existing entity for AriaCast. It does not rename HA entities, create players, or edit the HA group. The central group still uses **target_entity**. Use **Activ** for exclusions.
 
 ### Group switches
 

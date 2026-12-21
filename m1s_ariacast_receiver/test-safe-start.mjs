@@ -272,6 +272,7 @@ await scenario('web editor denies stale edits and protects disabled destinations
   const page=await (await fetch(t.admin+'/')).text();
   assert.match(page,/Playere M1S Cast/);
   assert.match(page,/Comutator de grup/);
+  assert.match(page,/Entitate media player/);
   new Function(page.split('<script>')[1].split('</script>')[0]);
   const data=await readSettings(t);
   assert.equal(data.rows.length,3);
@@ -425,6 +426,118 @@ await scenario('missing assigned switch protects a selected hub while previously
   assert.equal((await c.control({action:'stop'})).status,'stopped');
   assert.deepEqual(t.memberSwitch.calls,[]);
   assert.equal(t.memberSwitch.sw.state,'off');
+},lan,editor,alias);
+unlinkSync(editor.path);
+const terrace='media_player.terasa';
+function addTerrace(t,entry='A'){
+  t.states[terrace]=hub(terrace,.02);
+  t.states[terrace].attributes.friendly_name='Boxa de afară';
+  t.hooks.extraSwitches={[terrace]:entry};
+}
+const setPlayer=playerEntity=>({id:'hub:A',name:'',active:true,playerEntity});
+await scenario('auto follows renamed M1S player and preserves the stable Android identity',async t=>{
+  assert.equal(rowA(await readSettings(t)).autoPlayer,a);
+  addTerrace(t);
+  t.hooks.extraSwitches[a]=null;
+  const row=rowA(await readSettings(t));
+  assert.equal(row.autoPlayer,terrace);
+  assert.equal(row.playerEntity,'');
+  const p=(await readPlayers(t)).find(p=>p.player_id==='hub:A');
+  assert.equal(p.entity,terrace);
+  assert.equal(p.name,'Boxa de afară');
+  assert.equal((await t.preflight(a)).reason,'player_entity');
+  assert.equal((await t.preflight(terrace)).status,'available');
+  assert.deepEqual(t.calls,[]);
+},lan,editor,alias);
+await scenario('foreign, unavailable, group, invalid and incompatible player IDs reject the entire edit',async t=>{
+  addTerrace(t);
+  t.states[terrace].state='unavailable';
+  const bad='media_player.something_else';
+  t.states[bad]={entity_id:bad,state:'idle',attributes:{}};
+  t.hooks.extraSwitches[bad]='A';
+  const data=await readSettings(t);
+  for(const id of [b,group,bad,terrace,alias,'media_player.missing','media_player.x/abc',null]){
+    const res=await save(t,data.revision,[{id:'hub:B',name:'Changed',active:false},setPlayer(id)]);
+    assert.equal(res.status,400);
+  }
+  assert.equal((await save(t,data.revision,[{...setPlayer(a),id:'group'}])).status,400);
+  assert.deepEqual(await readSettings(t),data);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.deepEqual(t.calls,[]);
+},lan,editor,alias);
+await scenario('two players require a choice, save both fields together, no stale direct playback',async t=>{
+  addTerrace(t);
+  const data=await readSettings(t);
+  assert.deepEqual(rowA(data).players.map(p=>p.id),[a,terrace]);
+  assert.equal(rowA(data).autoPlayer,'');
+  assert.ok(!(await readPlayers(t)).some(p=>p.player_id==='hub:A'));
+  assert.equal((await t.preflight(a)).reason,'player_entity');
+  assert.equal((await save(t,data.revision,[{...setPlayer(terrace),groupSwitch:alias}])).status,200);
+  const row=rowA(await readSettings(t));
+  assert.equal(row.playerEntity,terrace);
+  assert.equal(row.groupSwitch,alias);
+  assert.equal(row.entity,terrace);
+  assert.deepEqual((await readPlayers(t)).filter(p=>p.player_id==='hub:A').map(p=>p.entity),[terrace]);
+  assert.equal((await t.preflight(a)).reason,'player_entity');
+  const stale=await t.connect(a,''),closed=once(stale.ws,'close');stale.send();await closed;
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.deepEqual(t.calls,[]);
+},lan,editor,alias);
+await scenario('saved entity survives restart, name edit and active playback, only that player gets commands',async t=>{
+  addTerrace(t);
+  const data=await readSettings(t);
+  assert.equal(rowA(data).playerEntity,terrace);
+  assert.equal((await save(t,data.revision,[{id:'hub:A',name:'Terasă',active:true}])).status,200);
+  const edited=await readSettings(t);
+  assert.equal(rowA(edited).groupSwitch,alias);
+  assert.equal(rowA(edited).playerEntity,terrace);
+  assert.equal((await t.preflight(terrace)).status,'available');
+  const c=await t.connect(terrace);c.send();
+  await until(async()=> (await c.control()).status==='active');
+  assert.equal((await save(t,edited.revision,[setPlayer(a)])).status,409);
+  assert.equal((await c.control({volume:.021})).status,'active');
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.calls.map(([cmd,id])=>[cmd,id]),[['play_media',terrace],['volume_set',terrace],['media_stop',terrace]]);
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
+  assert.equal(t.first.attributes.volume_level,.41);
+},lan,editor,alias);
+await scenario('group startup reduction and partial volume use only the assigned individual entity',async t=>{
+  addTerrace(t);
+  const ga=t.g.attributes;
+  t.states[terrace].attributes.volume_level=.5;
+  t.members.B.state='offline';ga.offline_hubs=[ga.selected_hubs[1]];
+  assert.equal((await t.preflight(group)).status,'available');
+  t.hooks.play=()=>{t.members.A.state='playing_group';ga.active_hubs=[ga.selected_hubs[0]];ga.ready_hubs=[...ga.active_hubs];};
+  const c=await t.connect(group);c.send();
+  await until(async()=> (await c.control()).status==='active');
+  assert.equal((await c.control({volume:.02})).status,'active');
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.calls.filter(([cmd])=>cmd==='volume_set'),[['volume_set',[terrace],.03],['volume_set',[terrace],.02]]);
+  assert.equal(t.first.attributes.volume_level,.41);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+},lan,editor,alias);
+await scenario('reassigned manual ID after preflight cannot start a different hub',async t=>{
+  addTerrace(t);
+  assert.equal((await t.preflight(terrace)).status,'available');
+  t.hooks.extraSwitches[terrace]='B';
+  assert.ok(!(await readPlayers(t)).some(p=>p.entity===terrace||p.entity===a));
+  const c=await t.connect(terrace),closed=once(c.ws,'close');c.send();await closed;
+  assert.deepEqual(t.calls,[]);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+},lan,editor,alias);
+await scenario('missing manual ID never silently falls back, clearing it restores automatic assignment',async t=>{
+  const data=await readSettings(t);
+  assert.equal(rowA(data).playerEntity,terrace);
+  assert.equal(rowA(data).entity,'');
+  assert.equal(rowA(data).autoPlayer,a);
+  assert.equal((await t.preflight(a)).reason,'player_entity');
+  assert.equal((await t.preflight(terrace)).reason,'player_entity');
+  assert.equal((await save(t,data.revision,[setPlayer('')])).status,200);
+  const row=rowA(await readSettings(t));
+  assert.equal(row.entity,a);
+  assert.equal(row.groupSwitch,alias);
+  assert.equal((await t.preflight(a)).status,'available');
+  assert.deepEqual(t.calls,[]);
 },lan,editor,alias);
 unlinkSync(editor.path);rmdirSync(dir);
 await scenario('a manual rejoin during the 300 ms confirmation cancels playback',async t=>{
