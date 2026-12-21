@@ -28,8 +28,11 @@ async function scenario(label,run){
     if(path==='/states/media_player.coordinator')return {entity_id:'media_player.coordinator',state:'idle',attributes:{}};
     calls.push({path,body});
     if(body.entity_id===group){
-      if(path.endsWith('/play_media'))Object.assign(g.attributes,{media_content_id:body.media_content_id,
-        media_intent_generation:10});
+      if(path.endsWith('/play_media')){
+        g.state='playing';
+        Object.assign(g.attributes,{media_content_id:body.media_content_id,
+          media_intent_generation:g.attributes.media_intent_generation+1,resume_after_restart:true});
+      }
       else if(path.endsWith('/volume_set'))g.attributes.volume_level=body.volume_level;
       else if(path.endsWith('/media_stop')){g.state='idle';g.attributes.resume_after_restart=false;}
       return [];
@@ -37,13 +40,16 @@ async function scenario(label,run){
     assert.equal(body.entity_id,individual);
     if(path.endsWith('/play_media')){
       i.state='playing';Object.assign(i.attributes,{media_content_id:body.media_content_id,
-        resume_after_reconnect:true,play_intent_generation:8});
+        resume_after_reconnect:true,play_intent_generation:i.attributes.play_intent_generation+1});
       g.attributes.member_diagnostics_by_entry_id.a.state='playing_individual';
-      g.attributes.active_hubs=['B'];g.attributes.ready_hubs=['B'];g.attributes.individual_hubs=['A'];
+      if(g.state==='playing'){g.attributes.active_hubs=['B'];g.attributes.ready_hubs=['B'];}
+      g.attributes.individual_hubs=['A'];
     }else if(path.endsWith('/volume_set')) i.attributes.volume_level=body.volume_level;
     else if(path.endsWith('/media_stop')){
-      i.state='idle';i.attributes.resume_after_reconnect=false;
+      i.state='idle';i.attributes.resume_after_reconnect=false;i.attributes.play_intent_generation++;
       g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
+      g.attributes.individual_hubs=[];
+      g.attributes.waiting_for_sync=['A'];
     }
     return [];
   }});
@@ -122,4 +128,32 @@ await scenario('group volume and stop address MP Group only',async t=>{
 await scenario('priority sound prevents individual takeover',async t=>{
   t.g.attributes.member_diagnostics_by_entry_id.a.state='playing_sound';
   const result=await t.availability();assert.notEqual(result.status,'takeover_available');assert.equal(t.calls.length,0);
+});
+await scenario('restart same individual immediately after stop with idle-group waiting marker',async t=>{
+  t.g.state='idle';
+  Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],
+    waiting_for_sync:[]});
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='idle';
+  t.g.attributes.member_diagnostics_by_entry_id.b.state='idle';
+  assert.equal((await t.availability()).status,'available');
+  let connection=await t.connect();
+  connection.ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.command(connection.key,{action:'stop'})).status,'stopped');
+  assert.equal(t.g.attributes.member_diagnostics_by_entry_id.a.state,'waiting_for_sync');
+  assert.equal((await t.availability()).status,'available');
+  connection=await t.connect();
+  connection.ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(connection.key)).status,'active');
+  assert.equal(t.calls.filter(call=>call.path.endsWith('play_media')).length,2);
+  await t.command(connection.key,{action:'stop'});
+  const groupAvailability=await t.request('/availability?target='+group);
+  assert.equal(groupAvailability.status,'available');
+});
+await scenario('waiting member of an active group remains protected',async t=>{
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
+  t.g.attributes.active_hubs=['B'];t.g.attributes.ready_hubs=['B'];
+  t.g.attributes.waiting_for_sync=['A'];
+  const result=await t.availability();
+  assert.equal(result.status,'target_unavailable');
+  assert.equal(t.calls.length,0);
 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Allow an individually stopped hub to start again while an idle group retains a waiting-for-sync marker.
+- Allow the next explicitly requested cast immediately after a confirmed explicit stop, while keeping the cooldown for unexpected disconnects.
+- Keep the stop session reserved until the HA stop service has completed.
+
 ## 0.2.0
 
 - Discover verified individual M1S media players and MP Group.

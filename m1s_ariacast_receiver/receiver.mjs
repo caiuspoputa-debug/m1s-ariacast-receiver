@@ -13,14 +13,23 @@ const MAX_START_PENDING = 750;
 const TAKEOVER_TTL_MS = 90000;
 
 // Only the known group entity contract is supported in this initial build.
-function safeGroup(state, options) {
+function idleGroupTransport(state) {
   const a = state.attributes ?? {};
   return state.state === 'idle' &&
     a.transport === 'clocked_shared_pcm_timeline' &&
     a.resume_after_restart === false &&
     a.source_rebuffering === false &&
-    ['active_hubs', 'individual_hubs', 'priority_sound_hubs', 'offline_hubs',
-      'waiting_for_sync'].every(key => Array.isArray(a[key]) && !a[key].length) &&
+    ['active_hubs', 'ready_hubs'].every(key => Array.isArray(a[key]) && !a[key].length);
+}
+
+function safeGroup(state, options) {
+  const a = state.attributes ?? {};
+  // Releasing an individual player marks its member waiting_for_sync even
+  // when the group has no transport. Such a marker is not a live reservation.
+  return idleGroupTransport(state) &&
+    ['individual_hubs', 'priority_sound_hubs', 'offline_hubs']
+      .every(key => Array.isArray(a[key]) && !a[key].length) &&
+    Array.isArray(a.waiting_for_sync) &&
     Array.isArray(a.selected_hubs) && a.selected_hubs.length > 0 &&
     Object.values(a.member_diagnostics_by_entry_id ?? {}).length >= a.selected_hubs.length &&
     Number.isFinite(a.media_intent_generation) &&
@@ -74,12 +83,13 @@ function individualContract(state) {
 }
 
 function individualStart(context, options) {
-  const { state, member } = context;
+  const { state, member, group } = context;
   const a = state.attributes ?? {};
   return individualContract(state) && state.state === 'idle' &&
     a.resume_after_reconnect === false &&
     a.volume_level >= 0 && a.volume_level <= options.max_start_volume &&
-    ['idle', 'excluded'].includes(member.state);
+    (['idle', 'excluded'].includes(member.state) ||
+      member.state === 'waiting_for_sync' && idleGroupTransport(group));
 }
 
 function individualTakeover(context, options) {
@@ -173,7 +183,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     if (s.closed) return;
     s.closed = true;
     locked ||= lock;
-    cooldown = Date.now() + 15000;
+    cooldown = Date.now() + (reason === 'explicit user stop' ? 0 : 15000);
     clearInterval(s.monitor);
     clearTimeout(s.timeout);
     s.queue.length = 0;
@@ -387,13 +397,13 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         '-i', 'pipe:0', '-c:a', 'copy', '-cluster_time_limit', '60',
         '-f', 'matroska', '-flush_packets', '1', 'pipe:1'], { windowsHide: true });
       s.muxer = muxer;
-      muxer.stdin.on('error', () => finish(s, 'muxer stdin failed', true));
-      muxer.on('error', () => finish(s, 'muxer failed', true));
-      muxer.on('exit', () => { if (current(s)) finish(s, 'muxer exited', true); });
+      muxer.stdin.on('error', () => { if (!s.userStopping) finish(s, 'muxer stdin failed', true); });
+      muxer.on('error', () => { if (!s.userStopping) finish(s, 'muxer failed', true); });
+      muxer.on('exit', () => { if (current(s) && !s.userStopping) finish(s, 'muxer exited', true); });
       muxer.stderr.resume();
       muxer.stdout.pipe(res);
       res.on('close', () => {
-        if (current(s)) finish(s, s.userStopping ? 'explicit user stop' : 'HA stream disconnected', !s.userStopping);
+        if (current(s) && !s.userStopping) finish(s, 'HA stream disconnected', true);
       });
       muxer.stdin.on('drain', () => drain(s));
       drain(s);
@@ -462,13 +472,16 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         writeFrame(s, data);
         if (s.count === 1 && current(s)) void start(s);
       });
-      ws.on('close', () => finish(s, 'sender disconnected', !s.confirmed && s.requested, true));
+      ws.on('close', () => {
+        if (!s.userStopping) finish(s, 'sender disconnected', !s.confirmed && s.requested, true);
+      });
       s.monitor = setInterval(async () => {
         if (!current(s)) return;
+        if (s.userStopping) return;
         if (Date.now() - s.lastFrame > 5000) return finish(s, 'sender timed out', true);
         if (s.requested && !s.confirmed && Date.now() > s.deadline)
           return finish(s, 'HA confirmation timed out', true);
-        if (!s.confirmed || s.checking || s.userStopping) return;
+        if (!s.confirmed || s.checking) return;
         s.checking = true;
         try {
           const state = await context(s.entity,s.entry);

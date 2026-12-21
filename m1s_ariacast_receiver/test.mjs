@@ -10,7 +10,7 @@ const options = {target_entity:'media_player.m1s_media_group', receiver_name:'Te
   stream_host:'127.0.0.1', sender_ip:'127.0.0.1', max_start_volume:0.03, tcpPort:0, udpPort:0};
 const free = () => ({state:'idle', attributes:{
   transport:'clocked_shared_pcm_timeline', resume_after_restart:false, source_rebuffering:false,
-  active_hubs:[], individual_hubs:[], priority_sound_hubs:[], offline_hubs:[], waiting_for_sync:[],
+  active_hubs:[], ready_hubs:[], individual_hubs:[], priority_sound_hubs:[], offline_hubs:[], waiting_for_sync:[],
   selected_hubs:['A'], member_diagnostics_by_entry_id:{a:{state:'idle'}},
   media_intent_generation:4, volume_level:0.02}});
 const playing = () => ({state:'playing',attributes:{...free().attributes,
