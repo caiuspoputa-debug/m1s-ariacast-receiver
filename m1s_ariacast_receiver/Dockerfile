@@ -4,4 +4,4 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY receiver.mjs ./
-CMD ["node", "/app/receiver.mjs"]
+CMD ["/usr/bin/with-contenv", "node", "/app/receiver.mjs"]

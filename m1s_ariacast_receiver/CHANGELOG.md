@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Preserve the Supervisor environment when launching Node under the HA base image.
+
 ## 0.1.0
 
 - Initial experimental independent receiver.
