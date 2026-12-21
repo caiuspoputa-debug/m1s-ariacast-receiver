@@ -15,7 +15,9 @@ Ports: UDP 12888, TCP 12889. Do not expose these ports outside the trusted LAN.
 
 ## Conflict protection
 
-M1S Cast 0.1.1 can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and existing lock protection.
+M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and existing lock protection.
+
+With allow_takeover enabled and an explicit sender_ip, M1S Cast 0.1.2 offers an authorization dialog for a healthy playing group. The authorization expires after 90 seconds, is single use, and is bound to the exact source, media intent generation, selected members and sender IP. The app must present it on the audio connection. Only after PCM arrives and fresh HA checks confirm the same group source will the receiver call play_media. The existing integration performs the group source transition. Individual playback, priority sounds, missing members and excessive volume remain protected. Canceling leaves the current source playing.
 
 Two successive HA checks precede the single play_media call, which is triggered by PCM frames. The receiver refuses unavailable, occupied or uncertain groups, unavailable members, individual playback or priority sound, and excessive volume. It checks the current URL and intent generation while streaming. Loss of ownership closes the stream and locks the receiver until it is restarted.
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3
+
+- Allow an explicitly confirmed replacement of an intact playing M1S group.
+- Bind a single-use, short-lived authorization to the selected source, media intent, sender IP and cohort.
+- Preserve the occupied-player refusal for sessions without authorization.
+
 ## 0.1.2
 
 - Add read-only availability preflight for M1S Cast before Android capture.

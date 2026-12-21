@@ -1,5 +1,5 @@
 name: "M1S AriaCast Receiver"
-version: "0.1.2"
+version: "0.1.3"
 slug: "m1s_ariacast_receiver"
 description: "Independent experimental AriaCast PCM receiver for M1S Media Group"
 arch:
@@ -16,9 +16,11 @@ options:
   stream_host: ""
   sender_ip: ""
   max_start_volume: 0.03
+  allow_takeover: true
 schema:
   target_entity: str
   receiver_name: str
   stream_host: str
   sender_ip: str
   max_start_volume: float(0,0.10)
+  allow_takeover: bool

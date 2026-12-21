@@ -13,6 +13,9 @@ const free = () => ({state:'idle', attributes:{
   active_hubs:[], individual_hubs:[], priority_sound_hubs:[], offline_hubs:[], waiting_for_sync:[],
   selected_hubs:['A'], member_diagnostics_by_entry_id:{a:{state:'idle'}},
   media_intent_generation:4, volume_level:0.02}});
+const playing = () => ({state:'playing',attributes:{...free().attributes,
+  active_hubs:['A'], ready_hubs:['A'], member_diagnostics_by_entry_id:{a:{state:'playing_group'}},
+  resume_after_restart:true, media_content_id:'radio://original', media_title:'Radio'}});
 async function scenario(label, run) {
   let state = free(), calls = [], decoder;
   let delayFirst = false;
@@ -33,8 +36,9 @@ async function scenario(label, run) {
   }});
   const sockets = [];
   const {tcp, udp} = await receiver.listen();
-  async function connect(path) {
-    const ws = new WebSocket('ws://127.0.0.1:'+tcp+path);
+  async function connect(path, token) {
+    const ws = new WebSocket('ws://127.0.0.1:'+tcp+path,
+      token ? {headers:{'X-M1S-Takeover':token}} : {});
     sockets.push(ws);
     const [hello] = await once(ws,'message');
     assert.equal(JSON.parse(hello).status,'READY');
@@ -60,6 +64,56 @@ await scenario('read-only preflight rejects busy target without a session', asyn
   assert.equal(t.calls.length,0);
   t.setState(free());
   assert.equal((await query()).status,200);
+});
+async function offer(t) {
+  const response=await fetch('http://127.0.0.1:'+t.tcp+'/availability');
+  assert.equal(response.status,409);
+  return response.json();
+}
+await scenario('request to replace current group requires explicit approval and an audio frame',async t=>{
+  t.setState(playing());
+  const permission=await offer(t);
+  assert.equal(permission.status,'takeover_available');
+  assert.equal(permission.title,'Radio');
+  assert.ok(permission.token);
+  assert.equal(t.calls.length,0); // merely showing the confirmation changes nothing
+  const a=await t.connect('/audio',permission.token);
+  await sleep(100); assert.equal(t.calls.length,0);
+  a.send(Buffer.alloc(3840));
+  await sleep(400);
+  assert.equal(t.calls.length,1);
+  assert.equal(t.calls[0].entity_id,options.target_entity);
+  assert.match(t.calls[0].media_content_id,/\/audio\/.+\.mka$/);
+  const duplicate=new WebSocket('ws://127.0.0.1:'+t.tcp+'/audio',
+    {headers:{'X-M1S-Takeover':permission.token}});
+  const [,r]=await once(duplicate,'unexpected-response');
+  assert.equal(r.statusCode,403);r.resume();
+});
+await scenario('no approval means busy source is untouched even after viewing confirmation',async t=>{
+  t.setState(playing());assert.equal((await offer(t)).status,'takeover_available');
+  const a=await t.connect('/audio');const closed=once(a,'close');
+  a.send(Buffer.alloc(3840));await closed;
+  assert.equal(t.calls.length,0);
+});
+await scenario('changed source after approval cannot be replaced',async t=>{
+  t.setState(playing());const permission=await offer(t);
+  const changed=playing();changed.attributes.media_content_id='radio://second';
+  changed.attributes.media_intent_generation=5;t.setState(changed);
+  const a=await t.connect('/audio',permission.token);
+  const closed=once(a,'close');a.send(Buffer.alloc(3840));
+  const [code,reason]=await closed;
+  assert.equal(code,1008);assert.equal(reason.toString(),'takeover source changed');
+  assert.equal(t.calls.length,0);
+});
+await scenario('individual, priority sound, and missing members cannot be replaced',async t=>{
+  for(const key of ['individual_hubs','priority_sound_hubs','offline_hubs','waiting_for_sync']){
+    const state=playing();state.attributes[key]=['A'];t.setState(state);
+    const response=await offer(t);
+    assert.notEqual(response.status,'takeover_available');assert.equal(response.token,undefined);
+  }
+  const state=playing();state.attributes.ready_hubs=[];t.setState(state);
+  assert.notEqual((await offer(t)).status,'takeover_available');
+  assert.equal(t.calls.length,0);
 });
 await scenario('discovery and full PCM conversion, no volume or stop calls', async t=>{
   const phone = createSocket('udp4');

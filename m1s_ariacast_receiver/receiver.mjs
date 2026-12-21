@@ -9,6 +9,8 @@ import { WebSocketServer } from 'ws';
 
 const FRAME_BYTES = 3840;
 const MAX_PENDING = 250;
+const MAX_START_PENDING = 750;
+const TAKEOVER_TTL_MS = 90000;
 
 // Only the known group entity contract is supported in this initial build.
 function safeGroup(state, options) {
@@ -24,6 +26,39 @@ function safeGroup(state, options) {
     Number.isFinite(a.media_intent_generation) &&
     Number.isFinite(a.volume_level) && a.volume_level >= 0 &&
     a.volume_level <= options.max_start_volume;
+}
+
+function sameMembers(first, second) {
+  if (!Array.isArray(first) || !Array.isArray(second) || first.length !== second.length)
+    return false;
+  const sortedSecond = [...second].sort();
+  return [...first].sort().every((member, index) => member === sortedSecond[index]);
+}
+
+// Only an intact group playback can be intentionally replaced.
+function safeTakeover(state, options) {
+  const a = state.attributes ?? {};
+  return state.state === 'playing' &&
+    a.transport === 'clocked_shared_pcm_timeline' &&
+    a.resume_after_restart === true &&
+    a.source_rebuffering === false &&
+    ['individual_hubs', 'priority_sound_hubs', 'offline_hubs', 'waiting_for_sync']
+      .every(key => Array.isArray(a[key]) && !a[key].length) &&
+    Array.isArray(a.selected_hubs) && a.selected_hubs.length > 0 &&
+    sameMembers(a.selected_hubs, a.active_hubs) &&
+    sameMembers(a.selected_hubs, a.ready_hubs) &&
+    typeof a.media_content_id === 'string' && a.media_content_id.length > 0 &&
+    Number.isInteger(a.media_intent_generation) &&
+    Number.isFinite(a.volume_level) && a.volume_level >= 0 &&
+    a.volume_level <= options.max_start_volume;
+}
+
+function matchesTakeover(state, authority, options) {
+  const a = state.attributes ?? {};
+  return Date.now() <= authority.expires && safeTakeover(state, options) &&
+    a.media_content_id === authority.mediaId &&
+    a.media_intent_generation === authority.generation &&
+    sameMembers(a.selected_hubs, authority.members);
 }
 
 export function createReceiver(options, { api, log = console.log } = {}) {
@@ -42,6 +77,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   let locked = false;
   let cooldown = 0;
   let stopping = false;
+  let takeoverOffer = null;
+  const takeoverEnabled = Boolean(sender) && options.allow_takeover !== false;
   const peer = req => req.socket.remoteAddress?.replace(/^::ffff:/, '');
   const permitted = ip => sender ? ip === sender : ip?.startsWith(host.split('.').slice(0, 3).join('.') + '.');
   const current = s => session === s && !s.closed && !stopping;
@@ -87,15 +124,19 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     try {
       const first = await getState();
       if (!current(s)) return;
-      if (!safeGroup(first, options)) return finish(s, 'target busy or uncertain', true);
+      const allowed = state => s.authority
+        ? matchesTakeover(state, s.authority, options)
+        : safeGroup(state, options);
+      if (!allowed(first)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
       const latest = await getState();
       if (!current(s)) return;
-      if (!safeGroup(latest, options) ||
+      if (!allowed(latest) ||
           first.attributes.media_intent_generation !== latest.attributes.media_intent_generation)
-        return finish(s, 'target changed during check', true);
+        return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', !s.authority);
       s.generation = latest.attributes.media_intent_generation;
       s.requested = true;
-      s.deadline = Date.now() + 10000;
+      s.deadline = Date.now() + 22000;
+      if (s.authority) log('Authorized group source replacement');
       await api('/services/media_player/play_media', {
         entity_id: target, media_content_id: s.url, media_content_type: 'music',
         extra: { title: 'M1S AriaCast' }
@@ -113,7 +154,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
 
   function writeFrame(s, data) {
     if (!s.muxer || s.waitingDrain) {
-      if (s.queue.length >= MAX_PENDING) return finish(s, 'audio queue overflow', true);
+      if (s.queue.length >= s.queueLimit)
+        return finish(s, 'audio queue overflow', true);
       s.queue.push(Buffer.from(data));
     } else if (!s.muxer.stdin.write(data)) {
       s.waitingDrain = true;
@@ -124,13 +166,14 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     while (current(s) && s.queue.length && !s.waitingDrain) {
       if (!s.muxer.stdin.write(s.queue.shift())) s.waitingDrain = true;
     }
+    if (s.queue.length <= MAX_PENDING) s.queueLimit = MAX_PENDING;
   }
 
   // A read-only preflight for M1S Cast. Capturing audio is unnecessary while the target is busy.
   async function availability(req, res) {
-    const reply = (code, status) => {
+    const reply = (code, status, extra = {}) => {
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ status }));
+      res.end(JSON.stringify({ status, ...extra }));
     };
     if (!permitted(peer(req))) return reply(403, 'sender_not_allowed');
     if (stopping) return reply(503, 'receiver_unavailable');
@@ -141,6 +184,19 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       const state = await getState();
       if (stopping || locked || session || Date.now() < cooldown)
         return reply(409, 'receiver_busy');
+      takeoverOffer = null;
+      if (takeoverEnabled && safeTakeover(state, options)) {
+        const a = state.attributes;
+        takeoverOffer = {
+          token: randomUUID(), ip: peer(req), expires: Date.now() + TAKEOVER_TTL_MS,
+          mediaId: a.media_content_id, generation: a.media_intent_generation,
+          members: [...a.selected_hubs]
+        };
+        return reply(409, 'takeover_available', {
+          token: takeoverOffer.token,
+          title: String(a.media_title || a.media_channel || 'Sursa actuală').slice(0, 120)
+        });
+      }
       if (!safeGroup(state, options)) {
         const a = state.attributes ?? {};
         const status = ['playing', 'buffering', 'paused'].includes(state.state) ||
@@ -194,11 +250,17 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   http.on('upgrade', (req, socket, head) => {
     const ip = peer(req);
     const audio = req.url === '/audio';
+    const suppliedToken = req.headers['x-m1s-takeover'];
+    const authority = audio && suppliedToken && takeoverOffer &&
+      takeoverOffer.token === suppliedToken && takeoverOffer.ip === ip &&
+      takeoverOffer.expires >= Date.now() ? takeoverOffer : null;
     if (!permitted(ip) || locked || stopping ||
+      (suppliedToken && !authority) ||
       (audio && (session || Date.now() < cooldown)) ||
       (!audio && (!['/control', '/stats'].includes(req.url) || (session && session.ip !== ip)))) {
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
+    if (audio) takeoverOffer = null;
     socketServer.handleUpgrade(req, socket, head, ws => {
       ws.on('error', () => ws.terminate());
       if (!audio) {
@@ -218,7 +280,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       }
       const path = '/audio/' + randomUUID() + '.mka';
       const s = { ip, path, url: 'http://' + host + ':' + http.address().port + path,
-        channels: new Set([ws]), queue: [], count: 0, closed: false, lastFrame: Date.now() };
+        authority, channels: new Set([ws]), queue: [], queueLimit: MAX_START_PENDING,
+        count: 0, closed: false, lastFrame: Date.now() };
       session = s;
       ws.send(JSON.stringify({status:'READY', sample_rate:48000, channels:2, frame_size:FRAME_BYTES}));
       ws.on('message', (data, binary) => {
@@ -279,7 +342,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const response = await fetch('http://supervisor/core/api' + path, {
       method: body ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(8000)
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(body ? 20000 : 8000)
     });
     if (!response.ok) throw Error('HA HTTP ' + response.status);
     return response.json();
