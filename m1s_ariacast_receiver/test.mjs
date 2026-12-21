@@ -26,6 +26,7 @@ async function scenario(label, run) {
       return structuredClone(state);
     }
     calls.push(body);
+    if(path.endsWith("/media_stop")){state=free();return [];}
     state = {state:'playing',attributes:{...free().attributes, resume_after_restart:true,
       media_intent_generation:5, media_content_id:body.media_content_id}};
     const metadataProbe=await fetch(body.media_content_id, {
@@ -120,7 +121,7 @@ await scenario('individual, priority sound, and missing members cannot be replac
   assert.notEqual((await offer(t)).status,'takeover_available');
   assert.equal(t.calls.length,0);
 });
-await scenario('discovery and full PCM conversion, no volume or stop calls', async t=>{
+await scenario('discovery and full PCM conversion, owned source released after sender disconnect', async t=>{
   const phone = createSocket('udp4');
   phone.bind(0,'127.0.0.1'); await once(phone,'listening');
   const response = once(phone,'message');
@@ -144,7 +145,7 @@ await scenario('discovery and full PCM conversion, no volume or stop calls', asy
   const end = once(t.decoder,'close');
   a.close(); await end;
   assert.equal(Buffer.concat(t.output).length,4*32000*4);
-  assert.equal(t.calls.length,1);
+  assert.equal(t.calls.length,2);assert.equal(t.calls[1].entity_id,options.target_entity);
 });
 for (const [label, update] of [
   ['busy group',s=>s.state='playing'],

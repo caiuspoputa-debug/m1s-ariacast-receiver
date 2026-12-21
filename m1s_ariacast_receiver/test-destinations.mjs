@@ -201,3 +201,52 @@ await scenario('new source after stale preflight is protected',async t=>{
   const {ws}=await t.connect();const closed=once(ws,'close');
   ws.send(Buffer.alloc(3840));await closed;assert.equal(t.calls.length,0);
 });
+function expiredGroup(t){
+  t.g.state='buffering';
+  Object.assign(t.g.attributes,{media_content_id:t.base+'/audio/ariacast/12345678-1234-1234-1234-123456789abc/12345',
+    last_failure:'group has no aligned receiver after prefill',watchdog_restart_attempts:3,stream_sequence:0,
+    active_hubs:[],ready_hubs:[],waiting_for_sync:['A','B'],individual_hubs:[],offline_hubs:[],priority_sound_hubs:[]});
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
+  t.g.attributes.member_diagnostics_by_entry_id.b.state='waiting_for_sync';
+}
+await scenario('recover expired group after Android update',async t=>{
+  expiredGroup(t);
+  const old=t.g.attributes.media_content_id;
+  assert.equal((await t.request('/availability?target='+group)).status,'available');
+  assert.equal(t.calls.length,0);
+  const {ws,key}=await t.connect(null,group);
+  ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  assert.notEqual(t.g.attributes.media_content_id,old);
+  assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
+});
+await scenario('release only expired group when selecting an individual hub',async t=>{
+  expiredGroup(t);
+  assert.equal((await t.availability()).status,'available');
+  assert.equal(t.calls.length,0);
+  const {ws,key}=await t.connect();
+  ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  assert.deepEqual(t.calls.map(c=>[c.path,c.body.entity_id]),[
+    ['/services/media_player/media_stop',group],['/services/media_player/play_media',individual]]);
+  await t.command(key,{action:'stop'});
+});
+await scenario('failed radio group or offline member remains protected',async t=>{
+  expiredGroup(t);t.g.attributes.media_content_id='radio://original';
+  assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
+  assert.notEqual((await t.availability()).status,'available');
+  expiredGroup(t);t.g.attributes.offline_hubs=['B'];
+  assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
+  assert.equal(t.calls.length,0);
+});
+await scenario('sender disconnect cleans only owned individual and permits repeat start',async t=>{
+  t.g.state='idle';Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],waiting_for_sync:[]});
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='idle';
+  t.g.attributes.member_diagnostics_by_entry_id.b.state='idle';
+  const {ws,key}=await t.connect();ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  ws.close();await sleep(350);
+  assert.equal(t.i.state,'idle');
+  assert.equal((await t.availability()).status,'available');
+  assert.deepEqual(t.calls.map(c=>c.path),['/services/media_player/play_media','/services/media_player/media_stop']);
+});

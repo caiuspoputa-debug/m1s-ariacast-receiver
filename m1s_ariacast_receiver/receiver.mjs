@@ -171,26 +171,51 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   // An old single-use AriaCast URL cannot receive more audio after its session
   // closes. HA may nevertheless retain buffering and resume_after_reconnect.
   // Recover only that failed source on an explicit request for this same hub.
-  function expiredIndividual(c) {
-    if (c.kind !== 'individual') return false;
-    const a = c.state.attributes ?? {};
-    if (c.state.state !== 'buffering' || !individualContract(c.state) ||
-        c.member.state !== 'playing_individual' || a.resume_after_reconnect !== true ||
-        a.last_failure_kind !== 'source_unavailable' || a.media_content_id !== a.last_media_id ||
-        a.volume_level < 0 || a.volume_level > options.max_start_volume ||
-        typeof a.media_content_id !== 'string') return false;
+  function expiredUrl(mediaId) {
+    if (typeof mediaId !== 'string') return false;
     try {
-      const url = new URL(a.media_content_id);
+      const url = new URL(mediaId);
       const origin = 'http://' + host + ':' + http.address().port;
       return url.origin === origin && !url.search && !url.hash && !url.username && !url.password &&
         /^\/audio\/ariacast\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/\d+$/.test(url.pathname) &&
         url.href !== session?.url;
     } catch { return false; }
   }
-
+  function expiredIndividual(c) {
+    if (c.kind !== 'individual') return false;
+    const a = c.state.attributes ?? {};
+    return c.state.state === 'buffering' && individualContract(c.state) &&
+      c.member.state === 'playing_individual' && a.resume_after_reconnect === true &&
+      a.last_failure_kind === 'source_unavailable' && a.media_content_id === a.last_media_id &&
+      a.volume_level >= 0 && a.volume_level <= options.max_start_volume &&
+      expiredUrl(a.media_content_id);
+  }
+  // The actual failed group state observed after Android was updated while a
+  // cast was connected: all selected routers waiting, no transport or decoder.
+  function expiredGroup(state) {
+    const a=state.attributes ?? {};
+    return state.state === 'buffering' && a.transport === 'clocked_shared_pcm_timeline' &&
+      a.last_failure === 'group has no aligned receiver after prefill' &&
+      Number.isInteger(a.watchdog_restart_attempts) && a.watchdog_restart_attempts > 0 &&
+      a.stream_sequence === 0 && a.source_rebuffering === false &&
+      ['active_hubs','ready_hubs','individual_hubs','priority_sound_hubs','offline_hubs']
+        .every(key=>Array.isArray(a[key]) && !a[key].length) &&
+      Array.isArray(a.selected_hubs) && a.selected_hubs.length>0 &&
+      sameMembers(a.selected_hubs,a.waiting_for_sync) &&
+      Object.values(a.member_diagnostics_by_entry_id ?? {}).filter(m=>m.state==='waiting_for_sync').length>=a.selected_hubs.length &&
+      Number.isInteger(a.media_intent_generation) &&
+      Number.isFinite(a.volume_level) && a.volume_level>=0 && a.volume_level<=options.max_start_volume &&
+      expiredUrl(a.media_content_id);
+  }
+  function individualAfterExpiredGroup(c) {
+    const a=c.state.attributes ?? {};
+    return c.kind==='individual' && individualContract(c.state) && c.state.state==='idle' &&
+      a.resume_after_reconnect===false && a.volume_level>=0 && a.volume_level<=options.max_start_volume &&
+      c.member.state==='waiting_for_sync' && expiredGroup(c.group);
+  }
   const allowed = (c, authority) => c.kind === 'group'
-    ? authority ? matchesTakeover(c.state, authority, options) : safeGroup(c.state, options)
-    : authority ? individualMatches(c, authority, options) : individualStart(c, options) || expiredIndividual(c);
+    ? authority ? matchesTakeover(c.state, authority, options) : safeGroup(c.state, options) || expiredGroup(c.state)
+    : authority ? individualMatches(c, authority, options) : individualStart(c, options) || expiredIndividual(c) || individualAfterExpiredGroup(c);
   function own(s, c) {
     const state = c.state, a = state.attributes ?? {};
     if (a.media_content_id !== s.url || !['playing', 'buffering'].includes(state.state) ||
@@ -205,7 +230,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     if (s.closed) return;
     s.closed = true;
     locked ||= lock;
-    cooldown = Date.now() + (reason === 'explicit user stop' ? 0 : 15000);
+    cooldown = Date.now() + (['explicit user stop','sender disconnected; owned playback stopped'].includes(reason) ? 0 : 15000);
     clearInterval(s.monitor);
     clearTimeout(s.timeout);
     s.queue.length = 0;
@@ -232,17 +257,51 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       '; PCM frames received=' + s.count);
   }
 
+  async function disconnected(s) {
+    if (!current(s) || s.userStopping) return;
+    if (!s.confirmed) return finish(s,'sender disconnected',!!s.requested,true);
+    // Keep ownership reserved while the HA stop is in flight. If a volume
+    // command is already pending, let it complete before checking ownership.
+    s.userStopping=true;
+    try {
+      for(let attempts=0;s.volumeChanging && attempts<20;attempts++)
+        await new Promise(resolve=>setTimeout(resolve,100));
+      if(!current(s))return;
+      if(s.volumeChanging)return finish(s,'sender disconnected; control busy',false,true);
+      const c=await context(s.entity,s.entry);
+      if(!current(s))return;
+      if(!own(s,c))return finish(s,'sender disconnected; ownership lost',false,true);
+      const latest=await context(s.entity,s.entry);
+      if(!current(s))return;
+      if(!own(s,latest))return finish(s,'sender disconnected; ownership lost',false,true);
+      await api('/services/media_player/media_stop',{entity_id:s.entity});
+      if(current(s))finish(s,'sender disconnected; owned playback stopped',false,true);
+    } catch(error) {
+      if(current(s))finish(s,'sender disconnected; stop not confirmed: '+error.message,false,true);
+    }
+  }
+
   async function start(s) {
     try {
       const first = await context(s.entity);
       if (!current(s)) return;
       if (!allowed(first, s.authority)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
-      const latest = await context(s.entity,first.entry);
+      let latest = await context(s.entity,first.entry);
       if (!current(s)) return;
       if (!allowed(latest, s.authority) || generation(first) !== generation(latest) ||
-          (expiredIndividual(first) && first.state.attributes.media_content_id !== latest.state.attributes.media_content_id))
+          ((expiredIndividual(first) || first.kind==="group" && expiredGroup(first.state)) && first.state.attributes.media_content_id !== latest.state.attributes.media_content_id) ||
+          (individualAfterExpiredGroup(first) && (first.group.attributes.media_content_id !== latest.group.attributes.media_content_id || first.group.attributes.media_intent_generation !== latest.group.attributes.media_intent_generation)))
         return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', !s.authority);
-      if (expiredIndividual(latest)) log("Recovering expired AriaCast source on " + s.entity);
+      if (expiredIndividual(latest) || latest.kind==="group" && expiredGroup(latest.state)) log("Recovering expired AriaCast source on " + s.entity);
+      if(individualAfterExpiredGroup(latest)){
+        log("Releasing expired AriaCast group before " + s.entity);
+        await api("/services/media_player/media_stop",{entity_id:groupTarget});
+        if(!current(s))return;
+        const released=await context(s.entity,latest.entry);
+        if(!current(s))return;
+        if(!individualStart(released,options) || generation(released)!==generation(latest))return finish(s,"target changed during group release",true);
+        latest=released;
+      }
       s.generation = generation(latest);
       s.entry = latest.entry;
       s.requested = true;
@@ -348,7 +407,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
           ['active_hubs', 'individual_hubs', 'priority_sound_hubs'].some(key =>
             Array.isArray(a[key]) && a[key].length)
           ? 'target_busy' : 'target_unavailable';
-        log('Availability refused: ' + status);
+        log('Availability refused: ' + status + ' on ' + entity);
         return reply(409, status);
       }
       return reply(200, 'available');
@@ -386,7 +445,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       if (!Number.isFinite(level) || level < 0 || level > maxControlVolume)
         return json(res,400,{status:'invalid_volume'});
       const c = await context(s.entity,s.entry);
-      if (!current(s) || !own(s,c)) return json(res,409,{status:'session_not_owned'});
+      if (!current(s) || s.userStopping || !own(s,c)) return json(res,409,{status:'session_not_owned'});
       await api('/services/media_player/volume_set',{entity_id:s.entity,volume_level:level});
       if (!current(s)) return json(res,409,{status:'session_not_owned'});
       const updated = await context(s.entity,s.entry);
@@ -498,7 +557,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         if (s.count === 1 && current(s)) void start(s);
       });
       ws.on('close', () => {
-        if (!s.userStopping) finish(s, 'sender disconnected', !s.confirmed && s.requested, true);
+        if (!s.userStopping) void disconnected(s);
       });
       s.monitor = setInterval(async () => {
         if (!current(s)) return;

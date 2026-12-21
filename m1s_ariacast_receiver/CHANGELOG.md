@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.5
+
+- Release a confirmed owned source on sender disconnect after fresh ownership checks. Recover the failed, empty AriaCast group after a disconnected sender, including a request for an individual member. Preserve protections for all other sources.
+
 ## 0.2.4
 
 - Advertise a persistent receiver identity during discovery and expose stable router IDs in the player list for per-HA display preferences.
