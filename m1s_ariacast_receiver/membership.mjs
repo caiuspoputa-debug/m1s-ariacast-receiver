@@ -14,7 +14,7 @@ const blocked=c=>{
     a.offline_hubs.includes(label(c.member)) || a.priority_sound_hubs.includes(label(c.member)) ||
     ['offline','playing_sound'].includes(c.member.state) || ['unknown','unavailable'].includes(c.state.state);
 };
-const separate=c=>!selected(c) &&
+const separate=c=>!selected(c) && c.member.ready_for_fanout!==true &&
   !c.group.attributes.active_hubs.includes(label(c.member)) &&
   !c.group.attributes.ready_hubs.includes(label(c.member));
 const samePlayer=(before,after)=>before.entry===after.entry && before.entity===after.entity &&
@@ -58,13 +58,8 @@ export function createMembership({api,registry,context,log,path,canStart}) {
   async function detach(s,before,authorized) {
     if (blocked(before)||pending.has(before.entry))return null;
     if (!selected(before))return separate(before) ? before : null;
-    // A normal idle member can be claimed directly by the integration.
-    // Only the suspended waiting marker or an approved live group member
-    // needs a temporary change to its inclusion switch.
-    if(before.member.state==='idle' && before.group.state==='idle' &&
-       before.group.attributes.resume_after_restart===false &&
-       !before.group.attributes.active_hubs.length && !before.group.attributes.ready_hubs.length)return before;
-    if(before.member.state==='playing_individual')return before;
+    // Selection, rather than a transient idle/waiting marker, determines whether
+    // this session needs a switch change. Never claim a pre-existing exclusion.
     if (!Number.isInteger(before.group.attributes.media_intent_generation))return null;
     const id=await identify(before.entity,before.entry);
     const {c,sw}=await observe(before.entity,before.entry,id);
@@ -123,7 +118,7 @@ export function createMembership({api,registry,context,log,path,canStart}) {
         if(!separate(c)){confirmations=0;await delay(100);continue;}
         const ours=digest(a.media_content_id)===r.cast && gen===r.generation+1 &&
           ['playing','buffering'].includes(c.state.state) && a.resume_after_reconnect===true &&
-          c.member.state==='playing_individual';
+          ['playing_individual','excluded'].includes(c.member.state);
         if(ours&&stopOwned){
           if(!await stopOwned(c))break;
           stopOwned=null;
@@ -131,7 +126,7 @@ export function createMembership({api,registry,context,log,path,canStart}) {
           continue;
         }
         if(c.state.state!=='idle'||a.resume_after_reconnect!==false){
-          if(ours && n<5){await delay(120);continue;}
+          if(ours && n<10){confirmations=0;await delay(120);continue;}
           break;
         }
         if(gen<r.generation||gen>r.generation+2||

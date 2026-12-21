@@ -44,6 +44,7 @@ async function scenario(label,run,overrides={},editor){
       for(const id of targets)states[id].attributes.volume_level=body.volume_level;
     }else{
       const s=states[entity],playing=service==='play_media';
+      if(service==='media_stop' && hooks.stop)return hooks.stop();
       s.state=playing?'playing':'idle';
       s.attributes.media_content_id=body.media_content_id;
       if(entity===group){
@@ -157,6 +158,55 @@ await scenario('idle suspended group member is detached before play and restored
     assert.equal(t.first.attributes.volume_level,.02);
   }
   assert.ok(t.calls.every(([,id])=>id===a));
+},lan);
+await scenario('selected idle hub is detached only on PCM and restored after HA ends playback',async t=>{
+  t.first.attributes.volume_level=.02;
+  t.members.A.state='idle';t.g.attributes.waiting_for_sync=[];
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  t.hooks.play=()=>assert.equal(t.memberSwitch.sw.state,'off');
+  c.send();
+  await until(async()=> (await c.control()).status==='active');
+  await sleep(600);
+  assert.deepEqual(t.memberSwitch.calls,['turn_off']);
+  const closed=once(c.ws,'close');
+  t.first.state='idle';t.first.attributes.resume_after_reconnect=false;
+  t.first.attributes.play_intent_generation++;t.members.A.state='excluded';
+  await closed;
+  assert.equal((await t.preflight()).status,'available');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
+  assert.deepEqual(t.calls.map(c=>c[0]),['play_media']);
+  assert.equal((await t.preflight(group)).status,'available');
+},lan);
+await scenario('wait for delayed HA stop before putting an idle member back, no duplicate stop',async t=>{
+  t.first.attributes.volume_level=.02;
+  t.members.A.state='idle';t.g.attributes.waiting_for_sync=[];
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();c.send();
+  await until(async()=> (await c.control()).status==='active');
+  t.hooks.stop=()=>{
+    setTimeout(()=>{
+      t.first.state='idle';t.first.attributes.resume_after_reconnect=false;
+      t.first.attributes.play_intent_generation++;
+    },320);
+    return [];
+  };
+  t.memberSwitch.hooks.changed=on=>{if(on)assert.equal(t.first.state,'idle');};
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
+  assert.deepEqual(t.calls.map(c=>c[0]),['play_media','media_stop']);
+},lan);
+await scenario('a member already excluded at the start stays out on disconnect',async t=>{
+  t.memberSwitch.change(false);
+  t.first.attributes.volume_level=.02;
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();c.send();
+  await until(async()=> (await c.control()).status==='active');
+  c.ws.terminate();
+  await until(()=>t.first.state==='idle');
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.equal(t.memberSwitch.sw.state,'off');
 },lan);
 await scenario('a player already outside the group stays out after cast',async t=>{
   t.memberSwitch.change(false);

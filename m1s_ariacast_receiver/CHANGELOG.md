@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.11
+
+- Temporarily remove every selected individual hub from MP Group before playback, including idle members. Wait for HA to confirm removal. A hub already outside the group receives no membership command.
+- Restore only the membership changed by AriaCast after verified playback ends, including Stop, lost senders and HA-side stops. Allow for delayed stop updates and respect manual switch changes, priority sounds and new sources.
+
 ## 0.2.10
 
 - Recognize an individual cast outside MP Group when its exact URL and intent generation match, HA reports the correct player and its FFmpeg reader is attached. Respect unavailable players, priority sounds and new sources.

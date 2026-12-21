@@ -19,7 +19,7 @@ const TAKEOVER_TTL_MS = 90000;
 const memberLabel = m => m.name + '@' + m.host;
 
 // Only skip an offline or priority receiver when both HA diagnostics agree.
-// The integration owns fan-out and rejoining. Do not toggle membership switches.
+// Group playback leaves membership switches to the integration.
 function groupPlan(state) {
   const a = state.attributes ?? {};
   const selected = a.selected_hubs;
@@ -431,12 +431,20 @@ export function createReceiver(options, { api, log = console.log, editor, member
          s.response && !s.response.destroyed && s.muxer && s.muxer.exitCode===null && !s.muxer.killed);
   }
 
+  function individualEnded(s,c) {
+    if(c.kind!=='individual'||c.entry!==s.entry||protectedMember(c))return false;
+    const a=c.state.attributes;
+    return c.state.state==='idle' && a.resume_after_reconnect===false &&
+      [s.generation+1,s.generation+2].includes(generation(c)) &&
+      (!a.media_content_id || a.media_content_id===s.url);
+  }
   function finish(s, reason, requireCheck = false, graceful = false) {
     if (s.closed) return;
     s.closed = true;
     if (requireCheck) needsPreflight = true;
     restartOffer = null;
-    const normal = ['explicit user stop','sender disconnected','sender disconnected; owned playback stopped'];
+    const normal = ['explicit user stop','sender disconnected','sender disconnected; owned playback stopped',
+      'individual playback ended'];
     pruneReleases();
     if(s.requested && s.installation && (normal.includes(reason)||reason==='ownership not confirmed')){
       recentReleases.set(s.entity,{ip:s.ip,installation:s.installation,entity:s.entity,label:s.label,url:s.url,
@@ -470,7 +478,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
       s.cleanup=(async()=>{
         await s.startTask;
         if(!s.lease)return;
-        await membership.restore(s.lease,async observed=>{
+        await membership.restore(s.lease,s.stopSent ? null : async observed=>{
           if(!s.requested||s.stopSent||!own(s,observed))return false;
           const latest=await context(s.entity,s.entry);
           if(!own(s,latest))return false;
@@ -501,9 +509,11 @@ export function createReceiver(options, { api, log = console.log, editor, member
       if(s.volumeChanging)return finish(s,'sender disconnected; control busy',false,true);
       const c=await context(s.entity,s.entry);
       if(!current(s))return;
+      if(individualEnded(s,c))return finish(s,'individual playback ended',true,true);
       if(!own(s,c))return finish(s,'sender disconnected; ownership lost',false,true);
       const latest=await context(s.entity,s.entry);
       if(!current(s))return;
+      if(individualEnded(s,latest))return finish(s,'individual playback ended',true,true);
       if(!own(s,latest))return finish(s,'sender disconnected; ownership lost',false,true);
       s.stopSent=true;
       await api('/services/media_player/media_stop',{entity_id:s.entity});
@@ -736,7 +746,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
     if (!permitted(peer(req))) return reply(403, 'sender_not_allowed');
     if (stopping) return reply(503, 'receiver_unavailable');
     const previous=session;
-    if(previous?.userStopping && previous.ip===peer(req) && previous.installation &&
+    if((previous?.userStopping || previous?.cleanup) && previous.ip===peer(req) && previous.installation &&
         previous.installation===installation(req)){
       for(let n=0;n<20 && session===previous && !stopping;n++)await delay(60);
     }
@@ -1008,7 +1018,9 @@ export function createReceiver(options, { api, log = console.log, editor, member
         s.checking = true;
         try {
           const state = await context(s.entity,s.entry);
-          if (current(s) && !s.userStopping && !own(s, state)) finish(s, 'HA ownership lost', true);
+          if (current(s) && !s.userStopping && individualEnded(s,state))
+            finish(s, 'individual playback ended', true);
+          else if (current(s) && !s.userStopping && !own(s, state)) finish(s, 'HA ownership lost', true);
           else if (current(s) && !s.userStopping && blocked(state)) await disconnected(s);
           else if (current(s) && !s.volumeChanging) s.volume=s.partialVolume ?? state.state.attributes?.volume_level;
         } catch { if (current(s) && !s.userStopping) finish(s, 'HA state unavailable', true); }
