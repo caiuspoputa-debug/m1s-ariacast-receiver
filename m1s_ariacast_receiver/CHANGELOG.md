@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0
+
+- Discover verified individual M1S media players and MP Group.
+- Allow an individually authorized source replacement of one group member while protecting priority sounds and other playback.
+- Control the volume or stop the active selected destination using the session authorization and fresh ownership checks.
+
 ## 0.1.4
 
 - Use the existing M1S integration single-client Cast URL format to exclude ICY metadata probes.

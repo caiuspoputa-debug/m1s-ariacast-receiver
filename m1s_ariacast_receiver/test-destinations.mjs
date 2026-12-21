@@ -1,0 +1,125 @@
+import {createReceiver} from './receiver.mjs';
+import {WebSocket} from 'ws';
+import {once} from 'node:events';
+import assert from 'node:assert/strict';
+import {setTimeout as sleep} from 'node:timers/promises';
+
+const group='media_player.m1s_media_group', individual='media_player.m1s_room';
+const options={target_entity:group,receiver_name:'Test',stream_host:'127.0.0.1',
+  sender_ip:'127.0.0.1',max_start_volume:.03,max_control_volume:.1,tcpPort:0,udpPort:0};
+const groupState=()=>({entity_id:group,state:'playing',attributes:{
+  transport:'clocked_shared_pcm_timeline',resume_after_restart:true,source_rebuffering:false,
+  media_content_id:'radio://group',media_title:'Existing group radio',media_intent_generation:9,
+  volume_level:.02,selected_hubs:['A','B'],active_hubs:['A','B'],ready_hubs:['A','B'],
+  individual_hubs:[],priority_sound_hubs:[],offline_hubs:[],waiting_for_sync:[],
+  member_diagnostics_by_entry_id:{a:{state:'playing_group'},b:{state:'playing_group'}}}});
+const individualState=()=>({entity_id:individual,state:'idle',attributes:{
+  friendly_name:'Room A',single_request_policy:'latest_request_wins',volume_apply_mode:'hub_alsa_softvol',
+  play_intent_generation:7,volume_level:.02,resume_after_reconnect:false}});
+
+async function scenario(label,run){
+  let g=groupState(),i=individualState();
+  const calls=[];
+  const receiver=createReceiver(options,{api:async(path,body)=>{
+    if(path==='/template')return {[individual]:'a','media_player.coordinator':'coordinator'};
+    if(path==='/states')return structuredClone([g,i,{entity_id:'media_player.coordinator',state:'idle',attributes:{}}]);
+    if(path==='/states/'+group)return structuredClone(g);
+    if(path==='/states/'+individual)return structuredClone(i);
+    if(path==='/states/media_player.coordinator')return {entity_id:'media_player.coordinator',state:'idle',attributes:{}};
+    calls.push({path,body});
+    if(body.entity_id===group){
+      if(path.endsWith('/play_media'))Object.assign(g.attributes,{media_content_id:body.media_content_id,
+        media_intent_generation:10});
+      else if(path.endsWith('/volume_set'))g.attributes.volume_level=body.volume_level;
+      else if(path.endsWith('/media_stop')){g.state='idle';g.attributes.resume_after_restart=false;}
+      return [];
+    }
+    assert.equal(body.entity_id,individual);
+    if(path.endsWith('/play_media')){
+      i.state='playing';Object.assign(i.attributes,{media_content_id:body.media_content_id,
+        resume_after_reconnect:true,play_intent_generation:8});
+      g.attributes.member_diagnostics_by_entry_id.a.state='playing_individual';
+      g.attributes.active_hubs=['B'];g.attributes.ready_hubs=['B'];g.attributes.individual_hubs=['A'];
+    }else if(path.endsWith('/volume_set')) i.attributes.volume_level=body.volume_level;
+    else if(path.endsWith('/media_stop')){
+      i.state='idle';i.attributes.resume_after_reconnect=false;
+      g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
+    }
+    return [];
+  }});
+  const {tcp}=await receiver.listen();
+  const base='http://127.0.0.1:'+tcp;
+  const sockets=[];
+  const request=async(path,options)=>{const response=await fetch(base+path,options);return {code:response.status,...await response.json()};};
+  const availability=()=>request('/availability?target='+individual);
+  const connect=async(token,entity=individual)=>{
+    const headers={'X-M1S-Target':entity};
+    if(token)headers['X-M1S-Takeover']=token;
+    const ws=new WebSocket('ws://127.0.0.1:'+tcp+'/audio',{headers});
+    sockets.push(ws);
+    const [hello]=await once(ws,'message');
+    const ready=JSON.parse(hello);
+    return {ws,key:ready.session_token};
+  };
+  const command=(key,value)=>request('/session',{method:'POST',
+    headers:{'X-M1S-Session':key,'Content-Type':'application/json'},body:JSON.stringify(value)});
+  const status=key=>request('/session',{headers:{'X-M1S-Session':key}});
+  try{await run({g,i,calls,availability,connect,command,status,request});console.log('PASS '+label);}
+  finally{for(const socket of sockets)socket.terminate();receiver.close();}
+}
+
+await scenario('player discovery excludes coordinator and only lists real media players',async t=>{
+  const result=await t.request('/players');
+  assert.equal(result.code,200);
+  assert.deepEqual(result.players.map(p=>p.entity),[group,individual]);
+  assert.equal((await t.request('/availability?target=media_player.coordinator')).code,503);
+  assert.equal(t.calls.length,0);
+});
+await scenario('individual takeover keeps remaining group source and controls only owned destination',async t=>{
+  const offer=await t.availability();
+  assert.equal(offer.status,'takeover_available');assert.match(offer.title,/doar acest hub/);
+  assert.equal(t.calls.length,0);
+  const {ws,key}=await t.connect(offer.token);
+  assert.equal((await t.status(key)).status,'not_ready');
+  ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  assert.equal(t.g.attributes.media_content_id,'radio://group');
+  assert.equal(t.g.attributes.media_intent_generation,9);
+  assert.deepEqual(t.g.attributes.active_hubs,['B']);
+  assert.equal((await t.command('invalid',{volume:.03})).code,403);
+  assert.equal((await t.command(key,{volume:.2})).code,400);
+  const volume=await t.command(key,{volume:.025});
+  assert.equal(volume.volume,.025);assert.equal(t.i.attributes.volume_level,.025);
+  assert.equal(t.g.attributes.volume_level,.02);
+  assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
+  assert.equal(t.i.state,'idle');assert.equal(t.g.state,'playing');
+  assert.deepEqual(t.calls.map(c=>c.path),[
+    '/services/media_player/play_media','/services/media_player/volume_set','/services/media_player/media_stop']);
+});
+await scenario('individual approval fails if original group source changed',async t=>{
+  const offer=await t.availability();t.g.attributes.media_intent_generation++;
+  const {ws}=await t.connect(offer.token);const closed=once(ws,'close');
+  ws.send(Buffer.alloc(3840));await closed;assert.equal(t.calls.length,0);
+});
+await scenario('individual volume refused if other source owns the hub',async t=>{
+  const offer=await t.availability();const {ws,key}=await t.connect(offer.token);
+  ws.send(Buffer.alloc(3840));await sleep(200);
+  t.i.attributes.media_content_id='radio://other'; t.i.attributes.play_intent_generation++;
+  const result=await t.command(key,{volume:.03});
+  assert.ok([403,409].includes(result.code));assert.equal(t.calls.length,1);
+});
+await scenario('group volume and stop address MP Group only',async t=>{
+  const offer=await t.request('/availability?target='+group);
+  assert.equal(offer.status,'takeover_available');
+  const {ws,key}=await t.connect(offer.token,group);
+  ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.command(key,{volume:.025})).volume,.025);
+  assert.equal(t.g.attributes.volume_level,.025);
+  assert.equal(t.i.attributes.volume_level,.02);
+  assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
+  assert.ok(t.calls.every(call=>call.body.entity_id===group));
+});
+await scenario('priority sound prevents individual takeover',async t=>{
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='playing_sound';
+  const result=await t.availability();assert.notEqual(result.status,'takeover_available');assert.equal(t.calls.length,0);
+});

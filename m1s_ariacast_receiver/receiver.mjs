@@ -61,11 +61,64 @@ function matchesTakeover(state, authority, options) {
     sameMembers(a.selected_hubs, authority.members);
 }
 
+function validEntity(entity) {
+  return typeof entity === 'string' && /^media_player\.[a-z0-9_]+$/.test(entity);
+}
+
+function individualContract(state) {
+  const a = state.attributes ?? {};
+  return a.single_request_policy === 'latest_request_wins' &&
+    a.volume_apply_mode === 'hub_alsa_softvol' &&
+    Number.isInteger(a.play_intent_generation) &&
+    Number.isFinite(a.volume_level);
+}
+
+function individualStart(context, options) {
+  const { state, member } = context;
+  const a = state.attributes ?? {};
+  return individualContract(state) && state.state === 'idle' &&
+    a.resume_after_reconnect === false &&
+    a.volume_level >= 0 && a.volume_level <= options.max_start_volume &&
+    ['idle', 'excluded'].includes(member.state);
+}
+
+function individualTakeover(context, options) {
+  const { state, group, member } = context;
+  const a = state.attributes ?? {};
+  if (!individualContract(state) || a.volume_level < 0 ||
+      a.volume_level > options.max_start_volume)
+    return null;
+  if (state.state === 'playing' && a.resume_after_reconnect === true &&
+      member.state === 'playing_individual' && typeof a.media_content_id === 'string')
+    return { kind: 'individual', mediaId: a.media_content_id, generation: a.play_intent_generation,
+      title: a.media_title || 'Sursa individuală actuală' };
+  const ga = group.attributes ?? {};
+  if (state.state === 'idle' && a.resume_after_reconnect === false &&
+      member.state === 'playing_group' && group.state === 'playing' &&
+      ga.resume_after_restart === true && ga.source_rebuffering === false &&
+      typeof ga.media_content_id === 'string' && Number.isInteger(ga.media_intent_generation))
+    return { kind: 'group_member', mediaId: ga.media_content_id, generation: ga.media_intent_generation,
+      individualGeneration: a.play_intent_generation,
+      title: (ga.media_title || 'MP Group') + ' (doar acest hub)' };
+  return null;
+}
+
+function individualMatches(context, authority, options) {
+  const proposal = individualTakeover(context, options);
+  return proposal !== null && Date.now() <= authority.expires &&
+    proposal.kind === authority.kind && proposal.mediaId === authority.mediaId &&
+    proposal.generation === authority.generation &&
+    proposal.individualGeneration === authority.individualGeneration &&
+    context.entry === authority.entry;
+}
+
 export function createReceiver(options, { api, log = console.log } = {}) {
-  const { target_entity: target, receiver_name: name, stream_host: host,
+  const { target_entity: groupTarget, receiver_name: name, stream_host: host,
     sender_ip: sender, max_start_volume: maxVolume } = options;
+  const maxControlVolume = options.max_control_volume ?? 0.1;
   if (isIP(host) !== 4 || (sender && isIP(sender) !== 4) ||
-      !/^media_player\.[a-z0-9_]+$/.test(target) ||
+      !validEntity(groupTarget) ||
+      !Number.isFinite(maxControlVolume) || maxControlVolume < 0 || maxControlVolume > 1 ||
       !Number.isFinite(maxVolume) || maxVolume < 0 || maxVolume > 0.1)
     throw Error('Invalid receiver configuration');
   const tcpPort = options.tcpPort ?? 12889;
@@ -82,13 +135,39 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   const peer = req => req.socket.remoteAddress?.replace(/^::ffff:/, '');
   const permitted = ip => sender ? ip === sender : ip?.startsWith(host.split('.').slice(0, 3).join('.') + '.');
   const current = s => session === s && !s.closed && !stopping;
-  const getState = () => api('/states/' + target);
-  const own = (s, state) => state.attributes?.media_content_id === s.url &&
-    ['playing', 'buffering'].includes(state.state) &&
-    state.attributes?.resume_after_restart === true &&
-    state.attributes?.media_intent_generation === s.generation + 1 &&
-    ['individual_hubs', 'priority_sound_hubs'].every(k =>
-      Array.isArray(state.attributes[k]) && !state.attributes[k].length);
+  const getState = entity => api('/states/' + entity);
+  async function registry() {
+    return api('/template', {template:
+      "{% set ns = namespace(items=[]) %}{% for e in integration_entities('aqara_m1s_zigbee_router') if e.startswith('media_player.') %}{% set ns.items = ns.items + [[e, config_entry_id(e)]] %}{% endfor %}{{ dict(ns.items) | to_json }}"});
+  }
+  async function context(entity, entry = null) {
+    if (!validEntity(entity)) throw Error('Invalid destination');
+    if (entity === groupTarget) return {kind:'group', entity, state:await getState(entity)};
+    if (!entry) {
+      const entries = await registry();
+      entry = entries?.[entity];
+    }
+    if (typeof entry !== 'string' || !entry) throw Error('Destination is not an M1S integration player');
+    const [state, group] = await Promise.all([getState(entity), getState(groupTarget)]);
+    const member = group.attributes?.member_diagnostics_by_entry_id?.[entry];
+    if (!individualContract(state) || group.attributes?.transport !== 'clocked_shared_pcm_timeline' || !member)
+      throw Error('Destination membership could not be verified');
+    return {kind:'individual', entity, entry, state, group, member};
+  }
+  const generation = c => c.kind === 'group'
+    ? c.state.attributes?.media_intent_generation : c.state.attributes?.play_intent_generation;
+  const allowed = (c, authority) => c.kind === 'group'
+    ? authority ? matchesTakeover(c.state, authority, options) : safeGroup(c.state, options)
+    : authority ? individualMatches(c, authority, options) : individualStart(c, options);
+  function own(s, c) {
+    const state = c.state, a = state.attributes ?? {};
+    if (a.media_content_id !== s.url || !['playing', 'buffering'].includes(state.state) ||
+        generation(c) !== s.generation + 1) return false;
+    return c.kind === 'group'
+      ? a.resume_after_restart === true && ['individual_hubs', 'priority_sound_hubs'].every(k =>
+        Array.isArray(a[k]) && !a[k].length)
+      : a.resume_after_reconnect === true && c.member.state === 'playing_individual';
+  }
 
   function finish(s, reason, lock = false, graceful = false) {
     if (s.closed) return;
@@ -123,30 +202,28 @@ export function createReceiver(options, { api, log = console.log } = {}) {
 
   async function start(s) {
     try {
-      const first = await getState();
+      const first = await context(s.entity);
       if (!current(s)) return;
-      const allowed = state => s.authority
-        ? matchesTakeover(state, s.authority, options)
-        : safeGroup(state, options);
-      if (!allowed(first)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
-      const latest = await getState();
+      if (!allowed(first, s.authority)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
+      const latest = await context(s.entity,first.entry);
       if (!current(s)) return;
-      if (!allowed(latest) ||
-          first.attributes.media_intent_generation !== latest.attributes.media_intent_generation)
+      if (!allowed(latest, s.authority) || generation(first) !== generation(latest))
         return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', !s.authority);
-      s.generation = latest.attributes.media_intent_generation;
+      s.generation = generation(latest);
+      s.entry = latest.entry;
       s.requested = true;
       s.deadline = Date.now() + 22000;
-      if (s.authority) log('Authorized group source replacement');
+      if (s.authority) log('Authorized source replacement on ' + s.entity);
       await api('/services/media_player/play_media', {
-        entity_id: target, media_content_id: s.url, media_content_type: 'music',
+        entity_id: s.entity, media_content_id: s.url, media_content_type: 'music',
         extra: { title: 'M1S AriaCast' }
       });
       if (!current(s)) return;
-      const state = await getState();
+      const state = await context(s.entity,s.entry);
       if (!current(s)) return;
       if (!own(s, state)) return finish(s, 'ownership not confirmed', true);
       s.confirmed = true;
+      s.volume = state.state.attributes?.volume_level;
       log('Playback owned by AriaCast');
     } catch (error) {
       if (current(s)) finish(s, 'HA request failed: ' + error.message, true);
@@ -170,8 +247,34 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     if (s.queue.length <= MAX_PENDING) s.queueLimit = MAX_PENDING;
   }
 
+  function json(res, code, body) {
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(body));
+  }
+  async function listPlayers(req, res) {
+    if (!permitted(peer(req))) return json(res,403,{status:'sender_not_allowed'});
+    try {
+      const [entries, states] = await Promise.all([registry(), api('/states')]);
+      const byId = new Map(states.map(state => [state.entity_id,state]));
+      const group = byId.get(groupTarget);
+      if (group?.attributes?.transport !== 'clocked_shared_pcm_timeline')
+        return json(res,503,{status:'ha_unavailable'});
+      const player = state => ({entity:state.entity_id, name:state.attributes?.friendly_name || state.entity_id,
+        state:state.state, volume:state.attributes?.volume_level ?? null});
+      const individuals = [];
+      for (const [entity,entry] of Object.entries(entries ?? {})) {
+        const state = byId.get(entity);
+        if (entity !== groupTarget && validEntity(entity) && state && individualContract(state) &&
+            group.attributes.member_diagnostics_by_entry_id?.[entry])
+          individuals.push(player(state));
+      }
+      individuals.sort((a,b)=>a.name.localeCompare(b.name));
+      return json(res,200,{players:[player(group),...individuals]});
+    } catch { return json(res,503,{status:'ha_unavailable'}); }
+  }
+
   // A read-only preflight for M1S Cast. Capturing audio is unnecessary while the target is busy.
-  async function availability(req, res) {
+  async function availability(req, res, entity) {
     const reply = (code, status, extra = {}) => {
       res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ status, ...extra }));
@@ -182,26 +285,31 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     if (locked) return reply(423, 'receiver_locked');
     if (Date.now() < cooldown) return reply(409, 'receiver_cooldown');
     try {
-      const state = await getState();
+      const c = await context(entity);
+      const state = c.state;
       if (stopping || locked || session || Date.now() < cooldown)
         return reply(409, 'receiver_busy');
       takeoverOffer = null;
-      if (takeoverEnabled && safeTakeover(state, options)) {
-        const a = state.attributes;
+      const a = state.attributes ?? {};
+      const proposal = c.kind === 'group'
+        ? safeTakeover(state, options) ? {kind:'group',mediaId:a.media_content_id,
+          generation:a.media_intent_generation,members:[...a.selected_hubs],
+          title:a.media_title || a.media_channel || 'Sursa actuală'} : null
+        : individualTakeover(c,options);
+      if (takeoverEnabled && proposal) {
         takeoverOffer = {
           token: randomUUID(), ip: peer(req), expires: Date.now() + TAKEOVER_TTL_MS,
-          mediaId: a.media_content_id, generation: a.media_intent_generation,
-          members: [...a.selected_hubs]
+          entity, entry:c.entry, ...proposal
         };
         return reply(409, 'takeover_available', {
           token: takeoverOffer.token,
-          title: String(a.media_title || a.media_channel || 'Sursa actuală').slice(0, 120)
+          title: String(proposal.title).slice(0, 120)
         });
       }
-      if (!safeGroup(state, options)) {
-        const a = state.attributes ?? {};
+      if (!allowed(c,null)) {
         const status = ['playing', 'buffering', 'paused'].includes(state.state) ||
-          a.resume_after_restart === true ||
+          a.resume_after_restart === true || a.resume_after_reconnect === true ||
+          c.kind === 'individual' && ['playing_group','playing_individual','playing_sound'].includes(c.member.state) ||
           ['active_hubs', 'individual_hubs', 'priority_sound_hubs'].some(key =>
             Array.isArray(a[key]) && a[key].length)
           ? 'target_busy' : 'target_unavailable';
@@ -214,8 +322,54 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       return reply(503, 'ha_unavailable');
     }
   }
+  async function controlSession(req,res) {
+    const s = session;
+    if (!s || !current(s) || s.ip !== peer(req) || req.headers['x-m1s-session'] !== s.controlToken)
+      return json(res,403,{status:'session_not_owned'});
+    if (!s.confirmed) return json(res,409,{status:'not_ready'});
+    if (req.method === 'GET') return json(res,200,{status:'active',volume:s.volume,max:maxControlVolume});
+    if (req.method !== 'POST') return json(res,405,{status:'invalid_method'});
+    if (s.volumeChanging || s.userStopping) return json(res,409,{status:'volume_busy'});
+    s.volumeChanging = true;
+    try {
+      let body = '';
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > 1024) return json(res,413,{status:'invalid_volume'});
+      }
+      let request;
+      try { request=JSON.parse(body); } catch { return json(res,400,{status:'invalid_volume'}); }
+      if (request?.action === 'stop') {
+        const c = await context(s.entity,s.entry);
+        if (!current(s) || !own(s,c)) return json(res,409,{status:'session_not_owned'});
+        s.userStopping = true;
+        await api('/services/media_player/media_stop',{entity_id:s.entity});
+        if (current(s)) finish(s,'explicit user stop');
+        return json(res,200,{status:'stopped'});
+      }
+      const level=request?.volume;
+      if (!Number.isFinite(level) || level < 0 || level > maxControlVolume)
+        return json(res,400,{status:'invalid_volume'});
+      const c = await context(s.entity,s.entry);
+      if (!current(s) || !own(s,c)) return json(res,409,{status:'session_not_owned'});
+      await api('/services/media_player/volume_set',{entity_id:s.entity,volume_level:level});
+      if (!current(s)) return json(res,409,{status:'session_not_owned'});
+      const updated = await context(s.entity,s.entry);
+      if (!current(s) || !own(s,updated)) return json(res,409,{status:'session_not_owned'});
+      s.volume = updated.state.attributes?.volume_level;
+      return json(res,200,{status:'active',volume:s.volume,max:maxControlVolume});
+    } catch {
+      if(current(s) && s.userStopping) finish(s,'user stop request failed',true);
+      return json(res,503,{status:'ha_unavailable'});
+    }
+    finally { s.volumeChanging = false; }
+  }
   const http = createServer(async (req, res) => {
-    if (req.method === 'GET' && req.url === '/availability') return availability(req, res);
+    const url = new URL(req.url,'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/players') return listPlayers(req,res);
+    if (req.method === 'GET' && url.pathname === '/availability')
+      return availability(req,res,url.searchParams.get('target') || groupTarget);
+    if (req.url === '/session') return controlSession(req,res);
     const s = session;
     if (s && current(s) && s.requested && req.method === 'GET' &&
         req.url === s.path && !s.muxer && [host, '127.0.0.1'].includes(peer(req))) {
@@ -238,7 +392,9 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       muxer.on('exit', () => { if (current(s)) finish(s, 'muxer exited', true); });
       muxer.stderr.resume();
       muxer.stdout.pipe(res);
-      res.on('close', () => { if (current(s)) finish(s, 'HA stream disconnected', true); });
+      res.on('close', () => {
+        if (current(s)) finish(s, s.userStopping ? 'explicit user stop' : 'HA stream disconnected', !s.userStopping);
+      });
       muxer.stdin.on('drain', () => drain(s));
       drain(s);
       return;
@@ -258,11 +414,13 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   http.on('upgrade', (req, socket, head) => {
     const ip = peer(req);
     const audio = req.url === '/audio';
+    const entity = req.headers['x-m1s-target'] || groupTarget;
     const suppliedToken = req.headers['x-m1s-takeover'];
     const authority = audio && suppliedToken && takeoverOffer &&
       takeoverOffer.token === suppliedToken && takeoverOffer.ip === ip &&
-      takeoverOffer.expires >= Date.now() ? takeoverOffer : null;
+      takeoverOffer.entity === entity && takeoverOffer.expires >= Date.now() ? takeoverOffer : null;
     if (!permitted(ip) || locked || stopping ||
+      (audio && !validEntity(entity)) ||
       (suppliedToken && !authority) ||
       (audio && (session || Date.now() < cooldown)) ||
       (!audio && (!['/control', '/stats'].includes(req.url) || (session && session.ip !== ip)))) {
@@ -290,10 +448,12 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       // (/audio/<receiver>/<token>/<sequence>), without changing the container.
       const path = '/audio/ariacast/' + randomUUID() + '/' + Date.now();
       const s = { ip, path, url: 'http://' + host + ':' + http.address().port + path,
-        authority, channels: new Set([ws]), queue: [], queueLimit: MAX_START_PENDING,
+        entity, authority, controlToken:randomUUID(),
+        channels: new Set([ws]), queue: [], queueLimit: MAX_START_PENDING,
         count: 0, closed: false, lastFrame: Date.now() };
       session = s;
-      ws.send(JSON.stringify({status:'READY', sample_rate:48000, channels:2, frame_size:FRAME_BYTES}));
+      ws.send(JSON.stringify({status:'READY', sample_rate:48000, channels:2, frame_size:FRAME_BYTES,
+        session_token:s.controlToken}));
       ws.on('message', (data, binary) => {
         if (!current(s) || !binary) return;
         if (data.length !== FRAME_BYTES) return finish(s, 'invalid PCM size', true);
@@ -308,11 +468,12 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         if (Date.now() - s.lastFrame > 5000) return finish(s, 'sender timed out', true);
         if (s.requested && !s.confirmed && Date.now() > s.deadline)
           return finish(s, 'HA confirmation timed out', true);
-        if (!s.confirmed || s.checking) return;
+        if (!s.confirmed || s.checking || s.userStopping) return;
         s.checking = true;
         try {
-          const state = await getState();
+          const state = await context(s.entity,s.entry);
           if (current(s) && !own(s, state)) finish(s, 'HA ownership lost', true);
+          else if (current(s)) s.volume=state.state.attributes?.volume_level;
         } catch { if (current(s)) finish(s, 'HA state unavailable', true); }
         finally { s.checking = false; }
       }, 500);

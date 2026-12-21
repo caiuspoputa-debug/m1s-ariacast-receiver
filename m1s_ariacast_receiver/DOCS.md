@@ -13,6 +13,14 @@ Development preview for Aqara M1S Zigbee Router integration 0.37.43 and its MP G
 
 Ports: UDP 12888, TCP 12889. Do not expose these ports outside the trusted LAN.
 
+## M1S Cast 0.2.0 destinations and volume
+
+Use the player selector in M1S Cast to choose MP Group or one individual M1S speaker. The receiver discovers members from the integration registration and the group diagnostics. For a selected member of a playing group, explicit approval allows the integration to detach only that member and retain the other group receivers. For the selected individual already playing another source, approval is bound to that individual source. Other sources and priority audio remain protected. The group destination follows the original group checks.
+
+Volume controls apply to the currently owned cast destination. The initial maximum is 10% (max_control_volume=0.10); this configurable ceiling is independent of the existing max_start_volume safety check. Use the Android slider while a cast owns its destination. Explicit stop checks current session ownership immediately before calling media_stop.
+
+M1S Cast saves and sets only Android STREAM_MUSIC to zero when it detects capturable media, then confirms audio is still available at zero before requesting HA playback. It restores the prior level on stop or recoverable failure. If Android process termination prevents cleanup, opening the app again restores a still-zero saved stream. Device-specific capture at media volume zero needs physical testing.
+
 ## Conflict protection
 
 M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and existing lock protection.
