@@ -70,7 +70,7 @@ async function scenario(label,run){
   const command=(key,value)=>request('/session',{method:'POST',
     headers:{'X-M1S-Session':key,'Content-Type':'application/json'},body:JSON.stringify(value)});
   const status=key=>request('/session',{headers:{'X-M1S-Session':key}});
-  try{await run({g,i,calls,availability,connect,command,status,request});console.log('PASS '+label);}
+  try{await run({g,i,calls,availability,connect,command,status,request,base});console.log('PASS '+label);}
   finally{for(const socket of sockets)socket.terminate();receiver.close();}
 }
 
@@ -156,4 +156,41 @@ await scenario('waiting member of an active group remains protected',async t=>{
   const result=await t.availability();
   assert.equal(result.status,'target_unavailable');
   assert.equal(t.calls.length,0);
+});
+
+function expired(t){
+  t.g.state='idle';
+  Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],individual_hubs:['A']});
+  t.g.attributes.member_diagnostics_by_entry_id.a.state='playing_individual';
+  const url=t.base+'/audio/ariacast/12345678-1234-1234-1234-123456789abc/12345';
+  t.i.state='buffering';
+  Object.assign(t.i.attributes,{media_content_id:url,last_media_id:url,resume_after_reconnect:true,
+    last_failure_kind:'source_unavailable'});
+}
+await scenario('restart same hub after disconnected cast leaves failed buffering source',async t=>{
+  expired(t);
+  assert.equal((await t.availability()).status,'available');
+  assert.equal(t.calls.length,0);
+  const old=t.i.attributes.media_content_id;
+  const {ws,key}=await t.connect();
+  ws.send(Buffer.alloc(3840));await sleep(250);
+  assert.equal((await t.status(key)).status,'active');
+  assert.notEqual(t.i.attributes.media_content_id,old);
+  assert.equal(t.calls.length,1);assert.equal(t.calls[0].path,'/services/media_player/play_media');
+  assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
+});
+await scenario('failed external or priority audio cannot be recovered as AriaCast',async t=>{
+  expired(t);
+  t.i.attributes.media_content_id=t.i.attributes.last_media_id='http://127.0.0.1:8098/stream/radio.wav';
+  assert.equal((await t.availability()).status,'target_busy');
+  expired(t);t.g.attributes.member_diagnostics_by_entry_id.a.state='playing_sound';
+  assert.equal((await t.availability()).status,'target_busy');
+  assert.equal(t.calls.length,0);
+});
+await scenario('new source after stale preflight is protected',async t=>{
+  expired(t);assert.equal((await t.availability()).status,'available');
+  t.i.attributes.media_content_id=t.i.attributes.last_media_id='radio://new';
+  t.i.attributes.play_intent_generation++;
+  const {ws}=await t.connect();const closed=once(ws,'close');
+  ws.send(Buffer.alloc(3840));await closed;assert.equal(t.calls.length,0);
 });

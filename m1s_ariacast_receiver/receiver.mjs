@@ -166,9 +166,29 @@ export function createReceiver(options, { api, log = console.log } = {}) {
   }
   const generation = c => c.kind === 'group'
     ? c.state.attributes?.media_intent_generation : c.state.attributes?.play_intent_generation;
+  // An old single-use AriaCast URL cannot receive more audio after its session
+  // closes. HA may nevertheless retain buffering and resume_after_reconnect.
+  // Recover only that failed source on an explicit request for this same hub.
+  function expiredIndividual(c) {
+    if (c.kind !== 'individual') return false;
+    const a = c.state.attributes ?? {};
+    if (c.state.state !== 'buffering' || !individualContract(c.state) ||
+        c.member.state !== 'playing_individual' || a.resume_after_reconnect !== true ||
+        a.last_failure_kind !== 'source_unavailable' || a.media_content_id !== a.last_media_id ||
+        a.volume_level < 0 || a.volume_level > options.max_start_volume ||
+        typeof a.media_content_id !== 'string') return false;
+    try {
+      const url = new URL(a.media_content_id);
+      const origin = 'http://' + host + ':' + http.address().port;
+      return url.origin === origin && !url.search && !url.hash && !url.username && !url.password &&
+        /^\/audio\/ariacast\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/\d+$/.test(url.pathname) &&
+        url.href !== session?.url;
+    } catch { return false; }
+  }
+
   const allowed = (c, authority) => c.kind === 'group'
     ? authority ? matchesTakeover(c.state, authority, options) : safeGroup(c.state, options)
-    : authority ? individualMatches(c, authority, options) : individualStart(c, options);
+    : authority ? individualMatches(c, authority, options) : individualStart(c, options) || expiredIndividual(c);
   function own(s, c) {
     const state = c.state, a = state.attributes ?? {};
     if (a.media_content_id !== s.url || !['playing', 'buffering'].includes(state.state) ||
@@ -217,8 +237,10 @@ export function createReceiver(options, { api, log = console.log } = {}) {
       if (!allowed(first, s.authority)) return finish(s, s.authority ? 'takeover source changed' : 'target busy or uncertain', !s.authority);
       const latest = await context(s.entity,first.entry);
       if (!current(s)) return;
-      if (!allowed(latest, s.authority) || generation(first) !== generation(latest))
+      if (!allowed(latest, s.authority) || generation(first) !== generation(latest) ||
+          (expiredIndividual(first) && first.state.attributes.media_content_id !== latest.state.attributes.media_content_id))
         return finish(s, s.authority ? 'takeover source changed' : 'target changed during check', !s.authority);
+      if (expiredIndividual(latest)) log("Recovering expired AriaCast source on " + s.entity);
       s.generation = generation(latest);
       s.entry = latest.entry;
       s.requested = true;

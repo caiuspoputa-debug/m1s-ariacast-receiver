@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Recover an expired single-use AriaCast source after sender disconnect when Home Assistant reports buffering and source_unavailable. Revalidate the exact source and intent generation before starting playback.
+
 ## 0.2.1
 
 - Allow an individually stopped hub to start again while an idle group retains a waiting-for-sync marker.
