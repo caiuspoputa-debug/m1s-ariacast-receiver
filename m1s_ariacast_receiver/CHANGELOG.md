@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.10
+
+- Recognize an individual cast outside MP Group when its exact URL and intent generation match, HA reports the correct player and its FFmpeg reader is attached. Respect unavailable players, priority sounds and new sources.
+- Handle fast switches, including a return to the first player while its Stop is still propagating. A recent stop can trigger read-only state checks for the same phone. The receiver never issues duplicate play commands.
+- Verify stale individual markers against idle, excluded HA players with expired local Cast URLs before allowing a group start.
+- Leave ordinary idle and excluded players in their original selection. Temporarily release a selected player waiting for synchronization or an approved member of a live group, and verify its return after playback. Honor manual switch changes.
+
 ## 0.2.9
 
 - Manage M1S names and the Active checkbox from the Home Assistant ingress page. Save settings by integration entry and enforce exclusions for both the player list and playback, including old clients.

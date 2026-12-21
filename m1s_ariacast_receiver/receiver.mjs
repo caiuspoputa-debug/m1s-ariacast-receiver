@@ -6,8 +6,10 @@ import { isIP } from 'node:net';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { createSettings } from './settings.mjs';
+import { createMembership } from './membership.mjs';
 
 const FRAME_BYTES = 3840;
 const MAX_PENDING = 250;
@@ -121,20 +123,39 @@ function individualContract(state) {
     Number.isFinite(a.volume_level);
 }
 
+// Being excluded from the group does not exclude an individual cast.
+// Check the exact member, not the room name alone.
+function outsideGroup(group,member) {
+  const a=group?.attributes;
+  if(!a || !member?.name || !member.host || member.ready_for_fanout===true) return false;
+  const label=memberLabel(member);
+  return Object.values(a.member_diagnostics_by_entry_id??{}).filter(m=>m && memberLabel(m)===label).length===1 &&
+    ['selected_hubs','active_hubs','ready_hubs','offline_hubs','priority_sound_hubs']
+      .every(k=>Array.isArray(a[k])&&!a[k].includes(label));
+}
+function protectedMember(c) {
+  const a=c.group.attributes;
+  return ['playing_sound','offline'].includes(c.member.state) ||
+    ['priority_sound_hubs','offline_hubs'].some(k=>!Array.isArray(a[k])||a[k].includes(memberLabel(c.member)));
+}
+
 function individualStart(context, options) {
   const { state, member, group } = context;
   const a = state.attributes ?? {};
-  return individualContract(state) && state.state === 'idle' &&
+  // 0.37.43 clears the intent on stop but only updates the member marker
+  // for selected players. An already excluded idle player can retain it.
+  const staleExcluded=member.state==='playing_individual' && outsideGroup(group,member);
+  return individualContract(state) && state.state === 'idle' && !protectedMember(context) &&
     a.resume_after_reconnect === false &&
     a.volume_level >= 0 && a.volume_level <= options.max_start_volume &&
-    (['idle', 'excluded'].includes(member.state) ||
+    (member.state==='idle' || member.state==='excluded' && outsideGroup(group,member) || staleExcluded ||
       member.state === 'waiting_for_sync' && idleGroupTransport(group));
 }
 
 function individualTakeover(context, options) {
   const { state, group, member } = context;
   const a = state.attributes ?? {};
-  if (!individualContract(state) || a.volume_level < 0 ||
+  if (protectedMember(context) || !individualContract(state) || a.volume_level < 0 ||
       a.volume_level > options.max_start_volume)
     return null;
   if (state.state === 'playing' && a.resume_after_reconnect === true &&
@@ -161,7 +182,7 @@ function individualMatches(context, authority, options) {
     context.entry === authority.entry;
 }
 
-export function createReceiver(options, { api, log = console.log, editor } = {}) {
+export function createReceiver(options, { api, log = console.log, editor, membershipPath } = {}) {
   const { target_entity: groupTarget, receiver_name: name, stream_host: host,
     sender_ip: sender, max_start_volume: maxVolume } = options;
   const maxControlVolume = options.max_control_volume ?? 0.1;
@@ -180,26 +201,40 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
   let needsPreflight = false;
   let restartOffer = null;
   let cooldown = 0;
+  const recentReleases = new Map();
+  function pruneReleases() {
+    for (const [id,r] of recentReleases) if(r.until<=Date.now())recentReleases.delete(id);
+  }
   let stopping = false;
   let takeoverOffer = null;
   let startOffer = null;
   const peer = req => req.socket.remoteAddress?.replace(/^::ffff:/, '');
   // An installation UUID correlates preflight and audio. It is not a
   // credential and can never authorize takeover on an open LAN.
-  const deviceFor = req => (sender || options.allow_lan_safe_start === true) && permitted(peer(req)) &&
-    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(req.headers['x-m1s-device'] ?? '')
+  const installation = req => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(req.headers['x-m1s-device'] ?? '')
     ? req.headers['x-m1s-device'] : null;
+  const deviceFor = req => (sender || options.allow_lan_safe_start === true) && permitted(peer(req)) ? installation(req) : null;
   const takeoverEnabled = Boolean(sender) && options.allow_takeover !== false;
   const sameLan = ip => isIP(ip ?? '') === 4 && ip.startsWith(host.split('.').slice(0, 3).join('.') + '.');
   const permitted = ip => sender ? ip === sender : sameLan(ip);
   const current = s => session === s && !s.closed && !stopping;
+  const membership=createMembership({api,registry,context,log,path:membershipPath,
+    canStart:s=>current(s)&&!s.detached});
+  let recovery=null, recoveryTimer;
+  function recover() {
+    if(stopping || session || recovery || !membership.hasPending())return;
+    recovery=membership.recover().catch(e=>log('Membership check failed: '+e.message))
+      .finally(()=>{recovery=null;});
+    return recovery;
+  }
   const getState = entity => api('/states/' + entity);
   const settings=editor && createSettings(editor,{
-    catalog, busy:()=>!!session||stopping,
+    catalog, busy:()=>!!session||!!recovery||stopping,
     invalidate:()=>{takeoverOffer=null;startOffer=null;restartOffer=null;log('M1S player settings saved');}
   });
   const enabled=entry=>settings?.active('hub:'+entry)!==false;
-  const blocked=c=>c.kind==='group' ? !!settings?.groupBlocked(c.state) : !enabled(c.entry);
+  const blocked=c=>c.kind==='group' ? !!settings?.groupBlocked(c.state) : !enabled(c.entry) ||
+    (membership.waiting(c.entry) && session?.lease?.entry!==c.entry);
   async function catalog() {
     const [entries,states]=await Promise.all([registry(),api('/states')]);
     const byId=new Map(states.map(s=>[s.entity_id,s]));
@@ -220,11 +255,44 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
   }
   async function registry() {
     return api('/template', {template:
-      "{% set ns = namespace(items=[]) %}{% for e in integration_entities('aqara_m1s_zigbee_router') if e.startswith('media_player.') %}{% set ns.items = ns.items + [[e, config_entry_id(e)]] %}{% endfor %}{{ dict(ns.items) | to_json }}"});
+      "{% set ns = namespace(items=[]) %}{% for e in integration_entities('aqara_m1s_zigbee_router') if e.startswith('media_player.') or e.startswith('switch.') %}{% set ns.items = ns.items + [[e, config_entry_id(e)]] %}{% endfor %}{{ dict(ns.items) | to_json }}"});
+  }
+  // An excluded player's diagnostic can remain playing_individual after
+  // Stop. Only clear our own expired, stopped streams in this local view.
+  // HA receives no edits. Recheck on every group ownership or start read.
+  async function checkedGroup() {
+    const state=await getState(groupTarget);
+    const a=state.attributes;
+    if(!Array.isArray(a?.individual_hubs)||!a.individual_hubs.length)return state;
+    const members=Object.entries(a.member_diagnostics_by_entry_id??{});
+    const stale=[];
+    for(const label of a.individual_hubs){
+      const matches=members.filter(([,m])=>m?.state==='playing_individual' && memberLabel(m)===label);
+      if(matches.length!==1||!outsideGroup(state,matches[0][1]))return state;
+      stale.push(matches[0][0]);
+    }
+    const ids=await registry();
+    const players=[];
+    for(const entry of stale){
+      const matches=Object.keys(ids).filter(id=>validEntity(id)&&id!==groupTarget&&ids[id]===entry);
+      if(matches.length!==1)return state;
+      players.push(matches[0]);
+    }
+    const actual=await Promise.all(players.map(getState));
+    if(!actual.every((p,i)=>p?.entity_id===players[i]&&individualContract(p)&&p.state==='idle'&&
+       p.attributes.resume_after_reconnect===false&&expiredUrl(p.attributes.media_content_id)))return state;
+    const latest=await getState(groupTarget);
+    const b=latest.attributes;
+    if(state.state!==latest.state||a.media_intent_generation!==b.media_intent_generation||
+       !sameMembers(a.individual_hubs,b.individual_hubs)||stale.some(entry=>{
+         const m=b.member_diagnostics_by_entry_id?.[entry];
+         return m?.state!=='playing_individual'||!b.individual_hubs.includes(memberLabel(m))||!outsideGroup(latest,m);
+       }))return latest;
+    return {...latest,attributes:{...b,individual_hubs:[]}};
   }
   async function context(entity, entry = null) {
     if (!validEntity(entity)) throw Error('Invalid destination');
-    if (entity === groupTarget) return {kind:'group', entity, state:await getState(entity)};
+    if (entity === groupTarget) return {kind:'group', entity, state:await checkedGroup()};
     if (!entry) {
       const entries = await registry();
       entry = entries?.[entity];
@@ -255,7 +323,8 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
     if (c.kind !== 'individual') return false;
     const a = c.state.attributes ?? {};
     return c.state.state === 'buffering' && individualContract(c.state) &&
-      c.member.state === 'playing_individual' && a.resume_after_reconnect === true &&
+      !protectedMember(c) && (c.member.state === 'playing_individual' ||
+        c.member.state==='excluded' && outsideGroup(c.group,c.member)) && a.resume_after_reconnect === true &&
       a.last_failure_kind === 'source_unavailable' && a.media_content_id === a.last_media_id &&
       a.volume_level >= 0 && a.volume_level <= limits.max_start_volume &&
       expiredUrl(a.media_content_id);
@@ -299,7 +368,11 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       groupGeneration: group?.media_intent_generation, groupSource: group?.media_content_id,
       members: []
     };
-    if (c.kind === 'individual') return snapshot;
+    if (c.kind === 'individual') {
+      snapshot.selected=group.selected_hubs?.includes(memberLabel(c.member));
+      snapshot.member=c.member.state;
+      return snapshot;
+    }
 
     // Group gain can differ from a member's last individual gain. Identify
     // selected routers by the integration's diagnostic name and entry ID.
@@ -352,7 +425,10 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
     return c.kind === 'group'
       ? a.resume_after_restart === true && Array.isArray(a.individual_hubs) && !a.individual_hubs.length &&
         Array.isArray(a.priority_sound_hubs)
-      : a.resume_after_reconnect === true && c.member.state === 'playing_individual';
+      : a.resume_after_reconnect === true && !protectedMember(c) && c.entry===s.entry &&
+        (c.member.state === 'playing_individual' ||
+         c.member.state==='excluded' && outsideGroup(c.group,c.member) &&
+         s.response && !s.response.destroyed && s.muxer && s.muxer.exitCode===null && !s.muxer.killed);
   }
 
   function finish(s, reason, requireCheck = false, graceful = false) {
@@ -361,6 +437,11 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
     if (requireCheck) needsPreflight = true;
     restartOffer = null;
     const normal = ['explicit user stop','sender disconnected','sender disconnected; owned playback stopped'];
+    pruneReleases();
+    if(s.requested && s.installation && (normal.includes(reason)||reason==='ownership not confirmed')){
+      recentReleases.set(s.entity,{ip:s.ip,installation:s.installation,entity:s.entity,label:s.label,url:s.url,
+        generation:s.generation+1,until:Date.now()+6000});
+    }else recentReleases.delete(s.entity);
     cooldown = Date.now() + (normal.includes(reason) ? 0 : reason==='ownership not confirmed' ? 2000 : 15000);
     clearInterval(s.monitor);
     clearTimeout(s.timeout);
@@ -383,7 +464,23 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       }
     }
     if (!s.muxer || !graceful) s.response?.destroy();
-    if (session === s) session = null;
+    if (s.lease || s.detaching) {
+      // Keep the reservation until the switch transaction and any delayed
+      // play_media have settled. A second phone must not race the return.
+      s.cleanup=(async()=>{
+        await s.startTask;
+        if(!s.lease)return;
+        await membership.restore(s.lease,async observed=>{
+          if(!s.requested||s.stopSent||!own(s,observed))return false;
+          const latest=await context(s.entity,s.entry);
+          if(!own(s,latest))return false;
+          s.stopSent=true;
+          await api('/services/media_player/media_stop',{entity_id:s.entity});
+          return true;
+        });
+      })().catch(e=>log('Release failed: '+e.message))
+        .finally(()=>{if(session===s)session=null;});
+    } else if (session === s) session = null;
     log('Session ended: ' + reason + (requireCheck ? ' (fresh preflight required)' : '') +
       '; target=' + s.entity + '; PCM frames received=' + s.count);
   }
@@ -408,6 +505,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       const latest=await context(s.entity,s.entry);
       if(!current(s))return;
       if(!own(s,latest))return finish(s,'sender disconnected; ownership lost',false,true);
+      s.stopSent=true;
       await api('/services/media_player/media_stop',{entity_id:s.entity});
       if(current(s))finish(s,'sender disconnected; owned playback stopped',false,true);
     } catch(error) {
@@ -453,6 +551,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       if (!current(s)) return null;
       attempts++;
       if (own(s,observed)) {
+        if(observed.member?.state==='excluded')log('Confirmed individual stream outside MP Group on '+s.entity);
         if (attempts>1) log('HA confirmed '+s.entity+' after '+attempts+' state checks');
         return observed;
       }
@@ -510,6 +609,16 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       }
       if (!current(s) || s.detached) return;
       if (!allowed(latest, s.authority)) return finish(s,'target changed during check');
+      s.entry=latest.entry;
+      if(latest.kind==='individual'){
+        s.detaching=true;
+        try {
+          latest=await membership.detach(s,latest,c=>allowed(c,s.authority));
+        } finally {s.detaching=false;}
+        if(!current(s)||s.detached)return;
+        if(!latest||blocked(latest)||(s.authority && Date.now()>s.authority.expires))
+          return finish(s,'individual group detach not confirmed',true);
+      }
       if (latest.kind==='group') {
         const plan=groupPlan(latest.state);
         log('Starting group: eligible='+plan.eligible.length+' skipped='+plan.skipped.length+
@@ -517,6 +626,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       }
       s.generation = generation(latest);
       s.entry = latest.entry;
+      s.label = latest.member && memberLabel(latest.member);
       s.requested = true;
       s.deadline = Date.now() + 22000;
       if (s.authority) log('Authorized source replacement on ' + s.entity);
@@ -588,6 +698,35 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
     } catch { return json(res,503,{status:'ha_unavailable'}); }
   }
 
+  // Only wait for a just-stopped session from the same phone. Never retry
+  // a command, extend consent, or wait out somebody else's source.
+  async function afterRelease(req,entity) {
+    let c=await context(entity);
+    pruneReleases();
+    const phone=installation(req),ip=peer(req);
+    if(!phone||!recentReleases.size)return c;
+    const until=Date.now()+2200;
+    for(let n=0;n<12 && Date.now()<until && !session && !stopping && !req.destroyed;n++){
+      const state=c.state,a=state.attributes;
+      if(c.kind==='individual'&&protectedMember(c))break;
+      const settling=[...recentReleases.values()].some(r=>{
+        if(r.ip!==ip||r.installation!==phone||r.until<=Date.now())return false;
+        if(r.entity===entity)return a.media_content_id===r.url && generation(c)===r.generation &&
+          ['playing','buffering'].includes(state.state) && !expiredIndividual(c,inspectLimits);
+        if(r.entity===groupTarget && c.kind==='individual')return state.state==='idle' &&
+          a.resume_after_reconnect===false && ['playing_group','waiting_for_sync'].includes(c.member.state) &&
+          c.group.attributes.media_content_id===r.url &&
+          [r.generation,r.generation+1].includes(c.group.attributes.media_intent_generation) &&
+          !idleGroupTransport(c.group);
+        return entity===groupTarget && state.state==='idle' && a.resume_after_restart===false &&
+          a.individual_hubs?.length===1 && r.label && a.individual_hubs[0]===r.label;
+      });
+      if(!settling)break;
+      await delay(Math.min(240,60*(n+1),until-Date.now()));
+      c=await context(entity);
+    }
+    return c;
+  }
   // A read-only preflight for M1S Cast. Capturing audio is unnecessary while the target is busy.
   async function availability(req, res, entity) {
     const reply = (code, status, extra = {}) => {
@@ -596,10 +735,15 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
     };
     if (!permitted(peer(req))) return reply(403, 'sender_not_allowed');
     if (stopping) return reply(503, 'receiver_unavailable');
-    if (session) return reply(409, 'receiver_busy');
+    const previous=session;
+    if(previous?.userStopping && previous.ip===peer(req) && previous.installation &&
+        previous.installation===installation(req)){
+      for(let n=0;n<20 && session===previous && !stopping;n++)await delay(60);
+    }
+    if (session || recovery || stopping) return reply(409, 'receiver_busy');
     if (Date.now() < cooldown) return reply(409, 'receiver_cooldown');
     try {
-      const c = await context(entity);
+      const c = await afterRelease(req,entity);
       const state = c.state;
       if(blocked(c))return reply(409,'target_unavailable',{reason:'disabled_in_settings'});
       if (stopping || session || Date.now() < cooldown)
@@ -651,7 +795,9 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
           ['active_hubs', 'individual_hubs', 'priority_sound_hubs'].some(key =>
             Array.isArray(a[key]) && a[key].length)
           ? 'target_busy' : 'target_unavailable';
-        log('Availability refused: ' + status + ' on ' + entity);
+        log('Availability refused: ' + status + ' on ' + entity+' state='+state.state+
+          ' member='+(c.member?.state??'group')+' individual='+(a.individual_hubs?.length??0)+
+          ' priority='+(a.priority_sound_hubs?.length??0));
         return reply(409, status);
       }
       if (!await rawGroupReady(c)) return reply(409,'target_unavailable');
@@ -716,8 +862,10 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
         const c = await context(s.entity,s.entry);
         if (!current(s) || !own(s,c)) return json(res,409,{status:'session_not_owned'});
         s.userStopping = true;
+        s.stopSent = true;
         await api('/services/media_player/media_stop',{entity_id:s.entity});
         if (current(s)) finish(s,'explicit user stop');
+        await s.cleanup;
         return json(res,200,{status:'stopped'});
       }
       const level=request?.volume;
@@ -805,7 +953,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       (audio && needsPreflight && !checked && !authority) ||
       (audio && !validEntity(entity)) ||
       (suppliedToken && !authority) ||
-      (audio && (session || Date.now() < cooldown)) ||
+      (audio && (session || recovery || Date.now() < cooldown)) ||
       (!audio && (!['/control', '/stats'].includes(req.url) || (session && session.ip !== ip)))) {
       return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
@@ -833,7 +981,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
       // (/audio/<receiver>/<token>/<sequence>), without changing the container.
       const path = '/audio/ariacast/' + randomUUID() + '/' + Date.now();
       const s = { ip, path, url: 'http://' + host + ':' + http.address().port + path,
-        entity, authority, device:deviceFor(req), startOffer:prepared, controlToken:randomUUID(),
+        entity, authority, device:deviceFor(req), installation:installation(req), startOffer:prepared, controlToken:randomUUID(),
         channels: new Set([ws]), queue: [], queueLimit: MAX_START_PENDING,
         count: 0, closed: false, lastFrame: Date.now() };
       session = s;
@@ -845,7 +993,7 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
         s.lastFrame = Date.now();
         s.count++;
         writeFrame(s, data);
-        if (s.count === 1 && current(s)) void start(s);
+        if (s.count === 1 && current(s)) s.startTask=start(s);
       });
       ws.on('close', () => {
         if (!s.userStopping) void disconnected(s);
@@ -874,6 +1022,9 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
         samplerate:48000, channels:2}), from.port, from.address);
   });
   async function listen() {
+    await recover();
+    recoveryTimer=setInterval(recover,30000);
+    recoveryTimer.unref();
     const admin=await settings?.listen();
     await new Promise((resolve,reject) => {
       http.once('error',reject); http.listen(tcpPort,bind,resolve);
@@ -888,10 +1039,12 @@ export function createReceiver(options, { api, log = console.log, editor } = {})
   }
   function close() {
     stopping = true;
+    clearInterval(recoveryTimer);
     settings?.close();
     if (session) finish(session, 'receiver shutdown');
     for (const ws of socketServer.clients) ws.terminate();
     socketServer.close(); http.closeAllConnections(); http.close(); udp.close();
+    return session?.cleanup ?? recovery;
   }
   return { listen, close };
 }
@@ -921,7 +1074,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!response.ok) throw Error('HA HTTP ' + response.status);
     return response.json();
   }
-  const receiver = createReceiver(options, { api, editor:{path:'/data/m1s-players.json'} });
+  const receiver = createReceiver(options, { api, editor:{path:'/data/m1s-players.json'},
+    membershipPath:'/data/m1s-detached.json' });
   await receiver.listen();
   for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => receiver.close());
 }

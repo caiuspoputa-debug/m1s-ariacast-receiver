@@ -3,5 +3,5 @@ RUN apk add --no-cache nodejs npm ffmpeg
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
-COPY receiver.mjs settings.mjs settings.html ./
+COPY receiver.mjs membership.mjs settings.mjs settings.html ./
 CMD ["/usr/bin/with-contenv", "node", "/app/receiver.mjs"]

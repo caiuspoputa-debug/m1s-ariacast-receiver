@@ -1,4 +1,5 @@
 import {createReceiver} from './receiver.mjs';
+import {groupSwitch} from './test-group-switch.mjs';
 import {WebSocket} from 'ws';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
@@ -10,18 +11,21 @@ const options={target_entity:group,receiver_name:'Test',stream_host:'127.0.0.1',
 const groupState=()=>({entity_id:group,state:'playing',attributes:{
   transport:'clocked_shared_pcm_timeline',resume_after_restart:true,source_rebuffering:false,
   media_content_id:'radio://group',media_title:'Existing group radio',media_intent_generation:9,
-  volume_level:.02,selected_hubs:['A','B'],active_hubs:['A','B'],ready_hubs:['A','B'],
+  volume_level:.02,selected_hubs:['Room@192.0.2.1','B'],active_hubs:['Room@192.0.2.1','B'],ready_hubs:['Room@192.0.2.1','B'],
   individual_hubs:[],priority_sound_hubs:[],offline_hubs:[],waiting_for_sync:[],
-  member_diagnostics_by_entry_id:{a:{state:'playing_group'},b:{state:'playing_group'}}}});
+  member_diagnostics_by_entry_id:{a:{name:'Room',host:'192.0.2.1',state:'playing_group'},b:{state:'playing_group'}}}});
 const individualState=()=>({entity_id:individual,state:'idle',attributes:{
   friendly_name:'Room A',single_request_policy:'latest_request_wins',volume_apply_mode:'hub_alsa_softvol',
   play_intent_generation:7,volume_level:.02,resume_after_reconnect:false}});
 
 async function scenario(label,run){
   let g=groupState(),i=individualState();
+  const memberSwitch=groupSwitch(g,'a');
   const calls=[];
   const receiver=createReceiver(options,{api:async(path,body)=>{
-    if(path==='/template')return {[individual]:'a','media_player.coordinator':'coordinator'};
+    if(path==='/template')return {[individual]:'a','media_player.coordinator':'coordinator',[memberSwitch.id]:'a'};
+    if(path==='/states/'+memberSwitch.id)return structuredClone(memberSwitch.sw);
+    if(path.startsWith('/services/switch/'))return memberSwitch.service(path,body);
     if(path==='/states')return structuredClone([g,i,{entity_id:'media_player.coordinator',state:'idle',attributes:{}}]);
     if(path==='/states/'+group)return structuredClone(g);
     if(path==='/states/'+individual)return structuredClone(i);
@@ -43,13 +47,13 @@ async function scenario(label,run){
         resume_after_reconnect:true,play_intent_generation:i.attributes.play_intent_generation+1});
       g.attributes.member_diagnostics_by_entry_id.a.state='playing_individual';
       if(g.state==='playing'){g.attributes.active_hubs=['B'];g.attributes.ready_hubs=['B'];}
-      g.attributes.individual_hubs=['A'];
+      g.attributes.individual_hubs=['Room@192.0.2.1'];
     }else if(path.endsWith('/volume_set')) i.attributes.volume_level=body.volume_level;
     else if(path.endsWith('/media_stop')){
       i.state='idle';i.attributes.resume_after_reconnect=false;i.attributes.play_intent_generation++;
       g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
       g.attributes.individual_hubs=[];
-      g.attributes.waiting_for_sync=['A'];
+      g.attributes.waiting_for_sync=['Room@192.0.2.1'];
     }
     return [];
   }});
@@ -70,8 +74,8 @@ async function scenario(label,run){
   const command=(key,value)=>request('/session',{method:'POST',
     headers:{'X-M1S-Session':key,'Content-Type':'application/json'},body:JSON.stringify(value)});
   const status=key=>request('/session',{headers:{'X-M1S-Session':key}});
-  try{await run({g,i,calls,availability,connect,command,status,request,base});console.log('PASS '+label);}
-  finally{for(const socket of sockets)socket.terminate();receiver.close();}
+  try{await run({g,i,calls,availability,connect,command,status,request,base,memberSwitch});console.log('PASS '+label);}
+  finally{for(const socket of sockets)socket.terminate();await receiver.close();}
 }
 
 await scenario('player discovery excludes coordinator and only lists real media players',async t=>{
@@ -106,6 +110,7 @@ await scenario('individual takeover keeps remaining group source and controls on
   assert.equal(t.g.attributes.volume_level,.02);
   assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
   assert.equal(t.i.state,'idle');assert.equal(t.g.state,'playing');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
   assert.deepEqual(t.calls.map(c=>c.path),[
     '/services/media_player/play_media','/services/media_player/volume_set','/services/media_player/media_stop']);
 });
@@ -147,11 +152,13 @@ await scenario('restart same individual immediately after stop with idle-group w
   connection.ws.send(Buffer.alloc(3840));await sleep(250);
   assert.equal((await t.command(connection.key,{action:'stop'})).status,'stopped');
   assert.equal(t.g.attributes.member_diagnostics_by_entry_id.a.state,'waiting_for_sync');
+  assert.deepEqual(t.memberSwitch.calls,[]);
   assert.equal((await t.availability()).status,'available');
   connection=await t.connect();
   connection.ws.send(Buffer.alloc(3840));await sleep(250);
   assert.equal((await t.status(connection.key)).status,'active');
   assert.equal(t.calls.filter(call=>call.path.endsWith('play_media')).length,2);
+  assert.deepEqual(t.memberSwitch.calls,['turn_off']);
   await t.command(connection.key,{action:'stop'});
   const groupAvailability=await t.request('/availability?target='+group);
   assert.equal(groupAvailability.status,'available');
@@ -159,7 +166,7 @@ await scenario('restart same individual immediately after stop with idle-group w
 await scenario('waiting member of an active group remains protected',async t=>{
   t.g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
   t.g.attributes.active_hubs=['B'];t.g.attributes.ready_hubs=['B'];
-  t.g.attributes.waiting_for_sync=['A'];
+  t.g.attributes.waiting_for_sync=['Room@192.0.2.1'];
   const result=await t.availability();
   assert.equal(result.status,'target_unavailable');
   assert.equal(t.calls.length,0);
@@ -167,7 +174,7 @@ await scenario('waiting member of an active group remains protected',async t=>{
 
 function expired(t){
   t.g.state='idle';
-  Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],individual_hubs:['A']});
+  Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],individual_hubs:['Room@192.0.2.1']});
   t.g.attributes.member_diagnostics_by_entry_id.a.state='playing_individual';
   const url=t.base+'/audio/ariacast/12345678-1234-1234-1234-123456789abc/12345';
   t.i.state='buffering';
@@ -205,7 +212,7 @@ function expiredGroup(t){
   t.g.state='buffering';
   Object.assign(t.g.attributes,{media_content_id:t.base+'/audio/ariacast/12345678-1234-1234-1234-123456789abc/12345',
     last_failure:'group has no aligned receiver after prefill',watchdog_restart_attempts:3,stream_sequence:0,
-    active_hubs:[],ready_hubs:[],waiting_for_sync:['A','B'],individual_hubs:[],offline_hubs:[],priority_sound_hubs:[]});
+    active_hubs:[],ready_hubs:[],waiting_for_sync:['Room@192.0.2.1','B'],individual_hubs:[],offline_hubs:[],priority_sound_hubs:[]});
   t.g.attributes.member_diagnostics_by_entry_id.a.state='waiting_for_sync';
   t.g.attributes.member_diagnostics_by_entry_id.b.state='waiting_for_sync';
 }
@@ -251,7 +258,7 @@ await scenario('sender disconnect cleans only owned individual and permits repea
   assert.deepEqual(t.calls.map(c=>c.path),['/services/media_player/play_media','/services/media_player/media_stop']);
 });
 await scenario('recover expired group while HA is retrying prefill',async t=>{
-  expiredGroup(t);t.g.attributes.source_rebuffering=true;t.g.attributes.active_hubs=['A','B'];
+  expiredGroup(t);t.g.attributes.source_rebuffering=true;t.g.attributes.active_hubs=['Room@192.0.2.1','B'];
   t.g.attributes.member_diagnostics_by_entry_id.a.ready_for_fanout=false;
   t.g.attributes.member_diagnostics_by_entry_id.b.ready_for_fanout=false;
   assert.equal((await t.request('/availability?target='+group)).status,'available');
@@ -261,9 +268,9 @@ await scenario('recover expired group while HA is retrying prefill',async t=>{
   await t.command(key,{action:'stop'});
 });
 await scenario('stale URL with ready or foreign group member is protected',async t=>{
-  expiredGroup(t);t.g.attributes.active_hubs=['A','foreign'];
+  expiredGroup(t);t.g.attributes.active_hubs=['Room@192.0.2.1','foreign'];
   assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
-  expiredGroup(t);t.g.attributes.ready_hubs=['A'];
+  expiredGroup(t);t.g.attributes.ready_hubs=['Room@192.0.2.1'];
   assert.equal((await t.request('/availability?target='+group)).status,'target_busy');
   assert.equal(t.calls.length,0);
 });

@@ -17,7 +17,7 @@ Keep UDP 12888 and TCP 12889 inside the trusted LAN.
 
 Open the add-on web UI in Home Assistant. The editor uses [Supervisor ingress](https://contributors.home-assistant.io/apps/guides/ingress/) and is separate from the audio API. The MP badge identifies media players. Enter the desired name, or clear the field for the HA name. Save while no cast is connected, then refresh the Android list. A local alias already set in Android overrides the shared name until cleared on that device.
 
-Uncheck **Activ** to hide an individual and reject playback on it, even from a cached list. Preferences are stored in the add-on data directory by HA integration entry. The group stays in the center of the Android 0.3.7 selector. If the group is disabled or HA still selects a disabled member, the center shows **Grup inactiv** and the receiver refuses group playback. HA does not offer a per-stream exclusion. The receiver never edits membership. An external membership change during a cast can race the periodic check. For a permanent exclusion from all group audio remove the hub from the HA group as well.
+Uncheck **Activ** to hide an individual and reject playback on it, even from a cached list. Preferences are stored in the add-on data directory by HA integration entry. The group stays in the center of the Android 0.3.7 selector. If the group is disabled or HA still selects a disabled member, the center shows **Grup inactiv** and the receiver refuses group playback. Changing the checkbox does not edit HA membership. An external membership change during a cast can race the periodic check. For a permanent exclusion from all group audio remove the hub from the HA group as well.
 
 Offline, unavailable and priority-sound destinations disappear from the Android list until available. For a temporary offline or priority state, the HA integration can play on its remaining eligible members and rejoin a recovered hub. The receiver checks the reported membership and refuses ambiguous states. Partial group volume applies only to verified active receivers, so the HA master level can differ from the app. A high master volume on a partial group prevents startup because lowering the master would also affect protected members.
 
@@ -35,6 +35,12 @@ M1S Cast saves and sets only Android STREAM_MUSIC to zero when it detects captur
 
 ## Conflict protection
 
+An idle, unsuspended player can start directly. The integration can leave a selected player suspended while waiting for synchronization, even when the group is idle. After the first PCM frame the receiver may temporarily turn off the matching **Include in M1S Media Group** switch for this player, or for an authorized transfer from a live group. A previously excluded hub stays excluded. Only an unambiguous switch belonging to that same integration entry is eligible.
+
+The receiver records its own switch change in the add-on data directory. At the end it checks the switch timestamp, source, player and group before restoring membership. A manual switch change takes precedence. Recovery is deferred when a priority sound, another source, missing diagnostics or an unavailable hub prevents a safe return. Check the log and HA membership if the switch was renamed, HA restarted mid-transfer or control of a switch could not be confirmed.
+
+When rapidly switching destinations, the receiver can recheck a recently stopped stream for up to 2.2 seconds while HA catches up. A ready target starts without a fixed pause. The receiver will not replace another sender's stream based on timing. An excluded player can only be confirmed outside the group with a matching URL, intent generation, active HA decoder connection and consistent membership diagnostics.
+
 M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and cannot authorize a volume reduction.
 
 With allow_takeover enabled and an explicit sender_ip, M1S Cast 0.1.2 offers an authorization dialog for a healthy playing group. The authorization expires after 90 seconds, is single use, and is bound to the exact source, media intent generation, selected members and sender IP. The app must present it on the audio connection. Only after PCM arrives and fresh HA checks confirm the same group source will the receiver call play_media. The existing integration performs the group source transition. Individual playback, priority sounds, missing members and excessive volume remain protected. Canceling leaves the current source playing.
@@ -45,4 +51,4 @@ An explicit stop, sender disconnect or timeout releases playback only after owne
 
 ## Local regression tests
 
-With Node and FFmpeg installed, run `npm ci`, `node test.mjs`, `node test-destinations.mjs` and `node test-safe-start.mjs`. These tests use a simulated HA endpoint and local network sockets.
+With Node and FFmpeg installed, run `npm ci`, `node test.mjs`, `node test-destinations.mjs`, `node test-safe-start.mjs` and `node test-transfer.mjs`. These tests use a simulated HA endpoint and local network sockets.

@@ -1,4 +1,5 @@
 import {createReceiver} from './receiver.mjs';
+import {groupSwitch} from './test-group-switch.mjs';
 import {WebSocket} from 'ws';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
@@ -28,8 +29,11 @@ async function scenario(label,run,overrides={},editor){
     waiting_for_sync:['One@192.0.2.1'],member_diagnostics_by_entry_id:members}};
   const states={[a]:hub(a,.41),[b]:hub(b,.0285),[group]:g};
   const calls=[],hooks={},sockets=[];
+  const memberSwitch=groupSwitch(g,'A');
   const receiver=createReceiver({...options,...overrides},{editor,log:()=>{},api:async(path,body)=>{
-    if(path==='/template')return {[a]:'A',[b]:'B'};
+    if(path==='/template')return {[a]:'A',[b]:'B',[memberSwitch.id]:'A',...hooks.extraSwitches};
+    if(path==='/states/'+memberSwitch.id)return structuredClone(memberSwitch.sw);
+    if(path.startsWith('/services/switch/'))return memberSwitch.service(path,body);
     if(path==='/states')return structuredClone(Object.values(states));
     if(path.startsWith('/states/'))return structuredClone(states[path.slice(8)]);
     const service=path.split('/').pop(),entity=body.entity_id;
@@ -67,9 +71,9 @@ async function scenario(label,run,overrides={},editor){
     return {ws,send:()=>ws.send(Buffer.alloc(3840)),control};
   };
   try{
-    await run({calls,hooks,preflight,connect,g,members,first:states[a],second:states[b],base,admin:'http://127.0.0.1:'+admin});
+    await run({calls,hooks,memberSwitch,preflight,connect,g,members,first:states[a],second:states[b],base,admin:'http://127.0.0.1:'+admin});
     console.log('PASS '+label);
-  }finally{for(const socket of sockets)socket.terminate();receiver.close();}
+  }finally{for(const socket of sockets)socket.terminate();await receiver.close();}
 }
 await scenario('41% idle hub, restart after app exit, raise to 100%, disconnect and repeat',async t=>{
   for(let n=0;n<2;n++){
@@ -83,7 +87,8 @@ await scenario('41% idle hub, restart after app exit, raise to 100%, disconnect 
     assert.deepEqual(t.calls.slice(before),[['volume_set',a,.03],['play_media',a,undefined]]);
     assert.equal((await c.control({volume:1})).volume,1);
     c.ws.terminate();
-    await until(()=>t.first.state==='idle');
+    await until(()=>t.first.state==='idle' && t.memberSwitch.sw.state==='on');
+    assert.deepEqual(t.memberSwitch.calls.slice(-2),['turn_off','turn_on']);
     assert.equal(t.second.attributes.volume_level,.0285);
     assert.equal(t.g.attributes.volume_level,.0285);
   }
@@ -135,6 +140,73 @@ await scenario('no automatic reduction without a configured sender',async t=>{
   assert.equal(t.calls.length,0);
 },{sender_ip:''});
 const lan={sender_ip:'',allow_lan_safe_start:true};
+await scenario('idle suspended group member is detached before play and restored after three stops',async t=>{
+  t.first.attributes.volume_level=.02;
+  for(let n=0;n<3;n++){
+    assert.equal((await t.preflight()).status,'available');
+    const c=await t.connect();
+    assert.equal(t.memberSwitch.calls.length,2*n);
+    t.hooks.play=()=>{assert.equal(t.memberSwitch.sw.state,'off');assert.deepEqual(t.g.attributes.selected_hubs,['Two@192.0.2.2']);};
+    c.send();
+    await until(async()=> (await c.control()).status==='active');
+    assert.equal((await c.control({action:'stop'})).status,'stopped');
+    assert.equal(t.memberSwitch.sw.state,'on');
+    assert.equal(t.members.A.state,'waiting_for_sync');
+    assert.deepEqual(t.memberSwitch.calls.slice(-2),['turn_off','turn_on']);
+    assert.equal(t.g.attributes.selected_hubs.length,2);
+    assert.equal(t.first.attributes.volume_level,.02);
+  }
+  assert.ok(t.calls.every(([,id])=>id===a));
+},lan);
+await scenario('a player already outside the group stays out after cast',async t=>{
+  t.memberSwitch.change(false);
+  for(let n=0;n<2;n++){
+    assert.equal((await t.preflight()).status,'available');
+    const c=await t.connect();c.send();
+    await until(async()=> (await c.control()).status==='active');
+    assert.equal((await c.control({action:'stop'})).status,'stopped');
+    t.members.A.state='playing_individual';
+    t.g.attributes.individual_hubs=['One@192.0.2.1'];
+  }
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.equal(t.memberSwitch.sw.state,'off');
+},lan);
+for(const variant of ['ambiguous','unavailable','ignored','manual change','priority','disconnected','failed play']){
+  await scenario('switch protection on '+variant,async t=>{
+    const sw=t.memberSwitch;
+    t.first.attributes.volume_level=.02;
+    if(variant==='ambiguous')t.hooks.extraSwitches={'switch.extra_include_in_m1s_media_group':'A'};
+    if(variant==='unavailable')sw.sw.state='unavailable';
+    if(variant==='ignored')sw.hooks.ignore=true;
+    if(variant==='failed play')t.hooks.play=()=>{
+      t.first.state='idle';t.first.attributes.resume_after_reconnect=false;
+      throw Error('HA play error');
+    };
+    await t.preflight();
+    const c=await t.connect();const closed=once(c.ws,'close');
+    sw.hooks.changed=async on=>{
+      if(on)return;
+      if(variant==='manual change'){sw.change(true);sw.change(false);}
+      if(variant==='priority'){t.members.A.state='playing_sound';t.g.attributes.priority_sound_hubs=['One@192.0.2.1'];}
+      if(variant==='disconnected'){c.ws.terminate();await sleep(100);}
+    };
+    c.send();await closed;await sleep(180);
+    if (variant!=='failed play')assert.deepEqual(t.calls,[]);
+    if(['ambiguous','unavailable'].includes(variant))assert.deepEqual(sw.calls,[]);
+    else if(['disconnected','failed play'].includes(variant))assert.deepEqual(sw.calls,['turn_off','turn_on']);
+    else assert.deepEqual(sw.calls,['turn_off']);
+  },lan);
+}
+await scenario('manual reselect during Cast is never undone',async t=>{
+  await t.preflight();const c=await t.connect();c.send();
+  await until(async()=> (await c.control()).status==='active');
+  t.memberSwitch.change(true);
+  t.first.state='idle';t.first.attributes.resume_after_reconnect=false;
+  t.first.attributes.play_intent_generation++;
+  c.ws.terminate();await sleep(150);
+  assert.deepEqual(t.memberSwitch.calls,['turn_off']);
+  assert.ok(!t.calls.some(([cmd])=>cmd==='media_stop'));
+},lan);
 const dir=mkdtempSync(join(tmpdir(),'m1s-settings-'));
 const editor={bind:'127.0.0.1',peer:'127.0.0.1',port:0,path:join(dir,'players.json')};
 const save=(t,revision,updates)=>fetch(t.admin+'/settings',{method:'POST',
@@ -244,6 +316,7 @@ await scenario('unconfirmed playback requires new preflight, never a permanent l
   const closed=once(c.ws,'close');c.send();await closed;
   assert.deepEqual(t.calls,[['play_media',a,undefined]]);
   assert.equal((await t.preflight()).status,'receiver_cooldown');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
   await sleep(2100);
   await assert.rejects(t.connect(),/403/);
   assert.equal((await t.preflight()).status,'available');
@@ -257,6 +330,7 @@ await scenario('a competing source during confirmation never receives a volume o
   t.hooks.play=()=>{t.first.attributes.media_content_id='radio://other';};
   await t.preflight();const c=await t.connect();const closed=once(c.ws,'close');c.send();await closed;
   assert.deepEqual(t.calls,[['play_media',a,undefined]]);
+  assert.deepEqual(t.memberSwitch.calls,['turn_off']);
 },lan);
 for(const variant of ['different device','new generation','different gain','changed membership','no preflight']){
   await scenario('reject stale start with '+variant,async t=>{
