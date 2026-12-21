@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Add read-only availability preflight for M1S Cast before Android capture.
+- Return the reason for rejected WebSocket sessions.
+
 ## 0.1.1
 
 - Preserve the Supervisor environment when launching Node under the HA base image.

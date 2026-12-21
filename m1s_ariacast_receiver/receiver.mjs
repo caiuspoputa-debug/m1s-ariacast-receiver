@@ -61,7 +61,13 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     clearInterval(s.monitor);
     clearTimeout(s.timeout);
     s.queue.length = 0;
-    for (const ws of s.channels) ws.terminate();
+    for (const ws of s.channels) {
+      if (ws.readyState === 1) {
+        ws.close(1008, reason.slice(0, 100));
+        const timer = setTimeout(() => ws.terminate(), 500);
+        timer.unref();
+      } else ws.terminate();
+    }
     if (s.muxer) {
       if (graceful) {
         s.muxer.stdin.end();
@@ -120,7 +126,39 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     }
   }
 
+  // A read-only preflight for M1S Cast. Capturing audio is unnecessary while the target is busy.
+  async function availability(req, res) {
+    const reply = (code, status) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ status }));
+    };
+    if (!permitted(peer(req))) return reply(403, 'sender_not_allowed');
+    if (stopping) return reply(503, 'receiver_unavailable');
+    if (session) return reply(409, 'receiver_busy');
+    if (locked) return reply(423, 'receiver_locked');
+    if (Date.now() < cooldown) return reply(409, 'receiver_cooldown');
+    try {
+      const state = await getState();
+      if (stopping || locked || session || Date.now() < cooldown)
+        return reply(409, 'receiver_busy');
+      if (!safeGroup(state, options)) {
+        const a = state.attributes ?? {};
+        const status = ['playing', 'buffering', 'paused'].includes(state.state) ||
+          a.resume_after_restart === true ||
+          ['active_hubs', 'individual_hubs', 'priority_sound_hubs'].some(key =>
+            Array.isArray(a[key]) && a[key].length)
+          ? 'target_busy' : 'target_unavailable';
+        log('Availability refused: ' + status);
+        return reply(409, status);
+      }
+      return reply(200, 'available');
+    } catch (error) {
+      log('Availability check failed: ' + error.message);
+      return reply(503, 'ha_unavailable');
+    }
+  }
   const http = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/availability') return availability(req, res);
     const s = session;
     if (s && current(s) && s.requested && req.method === 'GET' &&
         req.url === s.path && !s.muxer && [host, '127.0.0.1'].includes(peer(req))) {

@@ -50,6 +50,17 @@ async function scenario(label, run) {
     if(decoder?.exitCode===null) decoder.kill();
   }
 }
+await scenario('read-only preflight rejects busy target without a session', async t=>{
+  const query=()=>fetch('http://127.0.0.1:'+t.tcp+'/availability');
+  const idle=await query(); assert.equal(idle.status,200);
+  assert.equal((await idle.json()).status,'available');
+  const busy=free(); busy.state='playing'; t.setState(busy);
+  const refused=await query(); assert.equal(refused.status,409);
+  assert.equal((await refused.json()).status,'target_busy');
+  assert.equal(t.calls.length,0);
+  t.setState(free());
+  assert.equal((await query()).status,200);
+});
 await scenario('discovery and full PCM conversion, no volume or stop calls', async t=>{
   const phone = createSocket('udp4');
   phone.bind(0,'127.0.0.1'); await once(phone,'listening');
@@ -85,7 +96,8 @@ for (const [label, update] of [
 ]) await scenario(label,async t=>{
   const s=free(); update(s); t.setState(s);
   const a=await t.connect('/audio'); const closed=once(a,'close');
-  a.send(Buffer.alloc(3840)); await closed;
+  a.send(Buffer.alloc(3840)); const [code, reason]=await closed;
+  assert.equal(code,1008); assert.equal(reason.toString(),"target busy or uncertain");
   assert.equal(t.calls.length,0);
   const retry=new WebSocket('ws://127.0.0.1:'+t.tcp+'/audio');
   const [,r]=await once(retry,'unexpected-response'); assert.equal(r.statusCode,403); r.resume();

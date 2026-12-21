@@ -15,6 +15,8 @@ Ports: UDP 12888, TCP 12889. Do not expose these ports outside the trusted LAN.
 
 ## Conflict protection
 
+M1S Cast 0.1.1 can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and existing lock protection.
+
 Two successive HA checks precede the single play_media call, which is triggered by PCM frames. The receiver refuses unavailable, occupied or uncertain groups, unavailable members, individual playback or priority sound, and excessive volume. It checks the current URL and intent generation while streaming. Loss of ownership closes the stream and locks the receiver until it is restarted.
 
 No stop or volume HA services are sent by the receiver. The stream ends by EOF. HA REST state checks and play_media are separate requests, so simultaneous external play commands can race. Full atomic conflict guarantees require an integration-level conditional service. Metadata POST is accepted without changing the HA title.
