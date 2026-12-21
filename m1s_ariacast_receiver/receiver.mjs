@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { createSettings } from './settings.mjs';
-import { createMembership } from './membership.mjs';
+import { createMembership, groupSwitchOptions, GroupSwitchError } from './membership.mjs';
 
 const FRAME_BYTES = 3840;
 const MAX_PENDING = 250;
@@ -219,6 +219,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
   const permitted = ip => sender ? ip === sender : sameLan(ip);
   const current = s => session === s && !s.closed && !stopping;
   const membership=createMembership({api,registry,context,log,path:membershipPath,
+    configured:entry=>settings?.groupSwitch(entry)??'',
     canStart:s=>current(s)&&!s.detached});
   let recovery=null, recoveryTimer;
   function recover() {
@@ -249,7 +250,8 @@ export function createReceiver(options, { api, log = console.log, editor, member
       const status=m.state==='playing_sound'?'Sunet prioritar':m.state==='offline'?'Indisponibil':
         !state?'Fără player în HA':!playableHub(state,m)?'Indisponibil':
         m.state==='playing_individual'||m.state==='playing_group'?'În redare':'Disponibil';
-      return {id:'hub:'+entry,entity,host:m.host,label:label||m.host,status,selected:a.selected_hubs.includes(memberLabel(m))};
+      return {id:'hub:'+entry,entity,host:m.host,label:label||m.host,status,selected:a.selected_hubs.includes(memberLabel(m)),
+        ...groupSwitchOptions(entries,entry,byId),returnPending:membership.waiting(entry)};
     }).sort((x,y)=>x.label.localeCompare(y.label,'ro'));
     return [{id:'group',entity:groupTarget,label:'Grup M1S',status:a.selected_hubs.length+' huburi selectate în HA'},...rows];
   }
@@ -371,6 +373,7 @@ export function createReceiver(options, { api, log = console.log, editor, member
     if (c.kind === 'individual') {
       snapshot.selected=group.selected_hubs?.includes(memberLabel(c.member));
       snapshot.member=c.member.state;
+      snapshot.groupSwitch=await membership.inspect(c);
       return snapshot;
     }
 
@@ -609,6 +612,8 @@ export function createReceiver(options, { api, log = console.log, editor, member
       }
       if (expiredIndividual(latest) || latest.kind==="group" && expiredGroup(latest.state)) log("Recovering expired AriaCast source on " + s.entity);
       if(individualAfterExpiredGroup(latest, s.startOffer ? inspectLimits : options)){
+        await membership.inspect(latest);
+        if(!current(s)||s.detached)return;
         log("Releasing expired AriaCast group before " + s.entity);
         await api("/services/media_player/media_stop",{entity_id:groupTarget});
         if(!current(s) || s.detached)return;
@@ -771,6 +776,8 @@ export function createReceiver(options, { api, log = console.log, editor, member
           title:a.media_title || a.media_channel || 'Sursa actuală'} : null
         : individualTakeover(c,options);
       if (takeoverEnabled && proposal) {
+        await membership.inspect(c);
+        if(stopping||session||Date.now()<cooldown)return reply(409,'receiver_busy');
         takeoverOffer = {
           token: randomUUID(), ip: peer(req), expires: Date.now() + TAKEOVER_TTL_MS,
           entity, entry:c.entry, ...proposal
@@ -811,11 +818,13 @@ export function createReceiver(options, { api, log = console.log, editor, member
         return reply(409, status);
       }
       if (!await rawGroupReady(c)) return reply(409,'target_unavailable');
+      await membership.inspect(c);
       if (stopping || session || Date.now() < cooldown) return reply(409,'receiver_busy');
       permitRestart();
       return reply(200, 'available');
     } catch (error) {
       log('Availability check failed: ' + error.message);
+      if(error instanceof GroupSwitchError)return reply(409,'target_unavailable',{reason:'group_switch'});
       return reply(503, 'ha_unavailable');
     }
   }

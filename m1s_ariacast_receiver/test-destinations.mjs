@@ -18,6 +18,13 @@ const individualState=()=>({entity_id:individual,state:'idle',attributes:{
   friendly_name:'Room A',single_request_policy:'latest_request_wins',volume_apply_mode:'hub_alsa_softvol',
   play_intent_generation:7,volume_level:.02,resume_after_reconnect:false}});
 
+async function waitActive(t,key){
+  for(let n=0;n<100;n++){
+    if((await t.status(key)).status==='active')return;
+    await sleep(20);
+  }
+  assert.fail('Timed out waiting for confirmed playback');
+}
 async function scenario(label,run){
   let g=groupState(),i=individualState();
   const memberSwitch=groupSwitch(g,'a');
@@ -98,7 +105,7 @@ await scenario('individual takeover keeps remaining group source and controls on
   assert.equal(t.calls.length,0);
   const {ws,key}=await t.connect(offer.token);
   assert.equal((await t.status(key)).status,'not_ready');
-  ws.send(Buffer.alloc(3840));await sleep(250);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   assert.equal(t.g.attributes.media_content_id,'radio://group');
   assert.equal(t.g.attributes.media_intent_generation,9);
@@ -121,7 +128,7 @@ await scenario('individual approval fails if original group source changed',asyn
 });
 await scenario('individual volume refused if other source owns the hub',async t=>{
   const offer=await t.availability();const {ws,key}=await t.connect(offer.token);
-  ws.send(Buffer.alloc(3840));await sleep(200);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   t.i.attributes.media_content_id='radio://other'; t.i.attributes.play_intent_generation++;
   const result=await t.command(key,{volume:.03});
   assert.ok([403,409].includes(result.code));assert.equal(t.calls.length,1);
@@ -130,7 +137,7 @@ await scenario('group volume and stop address MP Group only',async t=>{
   const offer=await t.request('/availability?target='+group);
   assert.equal(offer.status,'takeover_available');
   const {ws,key}=await t.connect(offer.token,group);
-  ws.send(Buffer.alloc(3840));await sleep(250);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.command(key,{volume:.025})).volume,.025);
   assert.equal(t.g.attributes.volume_level,.025);
   assert.equal(t.i.attributes.volume_level,.02);
@@ -150,7 +157,7 @@ await scenario('detach a selected idle member and restore on every stop includin
   assert.equal((await t.availability()).status,'available');
   let connection=await t.connect();
   assert.deepEqual(t.memberSwitch.calls,[]);
-  connection.ws.send(Buffer.alloc(3840));await sleep(250);
+  connection.ws.send(Buffer.alloc(3840));await waitActive(t,connection.key);
   assert.deepEqual(t.memberSwitch.calls,['turn_off']);
   assert.equal(t.memberSwitch.sw.state,'off');
   assert.equal((await t.command(connection.key,{action:'stop'})).status,'stopped');
@@ -158,7 +165,7 @@ await scenario('detach a selected idle member and restore on every stop includin
   assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
   assert.equal((await t.availability()).status,'available');
   connection=await t.connect();
-  connection.ws.send(Buffer.alloc(3840));await sleep(250);
+  connection.ws.send(Buffer.alloc(3840));await waitActive(t,connection.key);
   assert.equal((await t.status(connection.key)).status,'active');
   assert.equal(t.calls.filter(call=>call.path.endsWith('play_media')).length,2);
   assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on','turn_off']);
@@ -191,7 +198,7 @@ await scenario('restart same hub after disconnected cast leaves failed buffering
   assert.equal(t.calls.length,0);
   const old=t.i.attributes.media_content_id;
   const {ws,key}=await t.connect();
-  ws.send(Buffer.alloc(3840));await sleep(250);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   assert.notEqual(t.i.attributes.media_content_id,old);
   assert.equal(t.calls.length,1);assert.equal(t.calls[0].path,'/services/media_player/play_media');
@@ -226,7 +233,7 @@ await scenario('recover expired group after Android update',async t=>{
   assert.equal((await t.request('/availability?target='+group)).status,'available');
   assert.equal(t.calls.length,0);
   const {ws,key}=await t.connect(null,group);
-  ws.send(Buffer.alloc(3840));await sleep(250);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   assert.notEqual(t.g.attributes.media_content_id,old);
   assert.equal((await t.command(key,{action:'stop'})).status,'stopped');
@@ -236,7 +243,7 @@ await scenario('release only expired group when selecting an individual hub',asy
   assert.equal((await t.availability()).status,'available');
   assert.equal(t.calls.length,0);
   const {ws,key}=await t.connect();
-  ws.send(Buffer.alloc(3840));await sleep(250);
+  ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   assert.deepEqual(t.calls.map(c=>[c.path,c.body.entity_id]),[
     ['/services/media_player/media_stop',group],['/services/media_player/play_media',individual]]);
@@ -254,7 +261,7 @@ await scenario('sender disconnect cleans only owned individual and permits repea
   t.g.state='idle';Object.assign(t.g.attributes,{resume_after_restart:false,active_hubs:[],ready_hubs:[],waiting_for_sync:[]});
   t.g.attributes.member_diagnostics_by_entry_id.a.state='idle';
   t.g.attributes.member_diagnostics_by_entry_id.b.state='idle';
-  const {ws,key}=await t.connect();ws.send(Buffer.alloc(3840));await sleep(250);
+  const {ws,key}=await t.connect();ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   ws.close();await sleep(350);
   assert.equal(t.i.state,'idle');
@@ -268,7 +275,7 @@ await scenario('recover expired group while HA is retrying prefill',async t=>{
   t.g.attributes.member_diagnostics_by_entry_id.b.ready_for_fanout=false;
   assert.equal((await t.request('/availability?target='+group)).status,'available');
   assert.equal((await t.availability()).status,'available');
-  const {ws,key}=await t.connect(null,group);ws.send(Buffer.alloc(3840));await sleep(250);
+  const {ws,key}=await t.connect(null,group);ws.send(Buffer.alloc(3840));await waitActive(t,key);
   assert.equal((await t.status(key)).status,'active');
   await t.command(key,{action:'stop'});
 });

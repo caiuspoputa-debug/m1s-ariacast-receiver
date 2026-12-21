@@ -2,7 +2,28 @@ import {readFileSync,writeFileSync,renameSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
 
-const switchId=/^switch\.[a-z0-9_]*include_in_m1s_media_group(?:_\d+)?$/;
+export const isSwitchId=id=>typeof id==='string' && /^switch\.[a-z0-9_]{1,248}$/.test(id);
+const standardId=/(?:\.|_)include_in_m1s_media_group(?:_\d+)?$/;
+const settleMs=300;
+export class GroupSwitchError extends Error {}
+const switchIds=(ids,entry)=>Object.keys(ids).filter(id=>isSwitchId(id)&&ids[id]===entry);
+
+// Only inspect switches owned by the player's M1S config entry. A user can
+// rename the entity ID independently of its display name and icon in HA.
+function candidate(id,sw) {
+  if(sw?.entity_id!==id)return null;
+  const name=String(sw.attributes?.friendly_name??'').trim();
+  const named=/(?:^|\s)Include in M1S Media Group$/i.test(name);
+  const icon=sw.attributes?.icon==='mdi:speaker-multiple';
+  const auto=standardId.test(id)||(named&&icon);
+  if(!auto&&!named&&!icon)return null;
+  return {id,name,auto,available:['on','off'].includes(sw.state)&&!!sw.last_changed};
+}
+export function groupSwitchOptions(ids,entry,byId) {
+  const switches=switchIds(ids,entry).map(id=>candidate(id,byId.get(id))).filter(Boolean);
+  const automatic=switches.filter(x=>x.auto);
+  return {switches,autoSwitch:automatic.length===1?automatic[0].id:''};
+}
 const label=m=>m.name+'@'+m.host;
 const digest=value=>createHash('sha256').update(String(value??'')).digest('hex');
 const selected=c=>c.group.attributes.selected_hubs.includes(label(c.member));
@@ -27,12 +48,12 @@ const sameGroup=(before,after)=>before.group.state===after.group.state &&
 
 // MP Group in 0.37.43 can keep an individual suspended even with an idle
 // group. Use its own membership switch, never a stop on the whole group.
-export function createMembership({api,registry,context,log,path,canStart}) {
+export function createMembership({api,registry,context,log,path,canStart,configured=()=>''}) {
   const pending=new Map();
   if (path) {
     try {
       for (const r of JSON.parse(readFileSync(path,'utf8'))) {
-        if (!switchId.test(r.id) || !r.changed || !r.entry || !Number.isInteger(r.generation))
+        if (!isSwitchId(r.id) || !r.changed || !r.entry || !Number.isInteger(r.generation))
           throw Error('Invalid saved group membership');
         pending.set(r.entry,r);
       }
@@ -45,14 +66,38 @@ export function createMembership({api,registry,context,log,path,canStart}) {
   }
   async function identify(entity,entry) {
     const ids=await registry();
-    const matches=Object.keys(ids).filter(k=>switchId.test(k)&&ids[k]===entry);
-    if(ids[entity]!==entry || matches.length!==1)throw Error('Missing or ambiguous M1S group switch');
-    return matches[0];
+    if(!entry||ids[entity]!==entry)throw Error('M1S player registration changed');
+    const manual=configured(entry);
+    if(manual){
+      if(!isSwitchId(manual)||ids[manual]!==entry)throw Error('Configured group switch no longer belongs to this hub');
+      return manual;
+    }
+    const keys=switchIds(ids,entry);
+    if(keys.length===1)return keys[0]; // readSwitch still verifies the role and state.
+    const states=await Promise.all(keys.map(id=>api('/states/'+id)));
+    if(states.some((sw,i)=>sw?.entity_id!==keys[i]))throw Error('Cannot verify M1S group switches');
+    const {autoSwitch}=groupSwitchOptions(ids,entry,new Map(states.map(sw=>[sw.entity_id,sw])));
+    if(!autoSwitch)throw Error('Missing or ambiguous M1S group switch, check M1S Cast settings');
+    return autoSwitch;
+  }
+  async function readSwitch(entry,id) {
+    const sw=await api('/states/'+id);
+    const match=candidate(id,sw);
+    if(!match?.available || (!match.auto&&configured(entry)!==id))
+      throw Error('Group membership switch unavailable or unverified: '+id);
+    return sw;
+  }
+  async function inspect(c) {
+    if(c.kind!=='individual'||!selected(c))return null;
+    try {
+      const id=await identify(c.entity,c.entry);
+      const sw=await readSwitch(c.entry,id);
+      if(sw.state!=='on')throw Error('Group selection and switch disagree: '+id);
+      return {id,changed:sw.last_changed};
+    } catch (e) {throw new GroupSwitchError(c.entity+' - '+e.message);}
   }
   async function observe(entity,entry,id) {
-    const [c,sw]=await Promise.all([context(entity,entry),api('/states/'+id)]);
-    if(sw?.entity_id!==id || !['on','off'].includes(sw.state) || !sw.last_changed)
-      throw Error('Group membership switch unavailable');
+    const [c,sw]=await Promise.all([context(entity,entry),readSwitch(entry,id)]);
     return {c,sw};
   }
   async function detach(s,before,authorized) {
@@ -63,6 +108,8 @@ export function createMembership({api,registry,context,log,path,canStart}) {
     if (!Number.isInteger(before.group.attributes.media_intent_generation))return null;
     const id=await identify(before.entity,before.entry);
     const {c,sw}=await observe(before.entity,before.entry,id);
+    const expected=s.startOffer?.snapshot.groupSwitch;
+    if(expected&&(expected.id!==id||expected.changed!==sw.last_changed))return null;
     if(!canStart(s)||blocked(c)||!selected(c)||sw.state!=='on'||!authorized(c)||
        !sameGroup(before,c)||!samePlayer(before,c))return null;
     if(c.group.state==='playing' && c.member.state==='playing_group' &&
@@ -81,15 +128,24 @@ export function createMembership({api,registry,context,log,path,canStart}) {
     s.lease=lease;
     pending.set(c.entry,lease);
     persist();
-    for(let n=0;n<12&&canStart(s);n++) {
+    log('Waiting for MP Group to release '+c.entity+' via '+id);
+    let confirming=false;
+    for(let n=0;n<21&&canStart(s);n++) {
+      if(confirming&&await identify(c.entity,c.entry)!==id)return null;
       const after=await observe(c.entity,c.entry,id);
       const next=after.c;
       if(!canStart(s)||after.sw.state!=='off'||after.sw.last_changed!==lease.changed||
           blocked(next)||!samePlayer(c,next)||!sameGroup(c,next))return null;
       if(separate(next)&&next.member.state==='excluded'){
-        log('Detached from MP Group: '+c.entity);
-        return next;
+        if(confirming){
+          log('Detached from MP Group: '+c.entity+' via '+id);
+          return next;
+        }
+        confirming=true;
+        await delay(settleMs);
+        continue;
       }
+      if(confirming)return null;
       await delay(100);
     }
     return null;
@@ -109,6 +165,8 @@ export function createMembership({api,registry,context,log,path,canStart}) {
       if(id!==r.id)return done('Changed group switch, leaving it untouched');
       let confirmations=0;
       for(let n=0;n<12;n++){
+        if(confirmations&&await identify(r.entity,r.entry)!==id)
+          return done('Changed group switch, leaving it untouched');
         const {c,sw}=await observe(r.entity,r.entry,id);
         if(sw.state!=='off'||sw.last_changed!==r.changed)
           return done('Group switch changed in HA, respecting current selection');
@@ -150,6 +208,6 @@ export function createMembership({api,registry,context,log,path,canStart}) {
       log('Group return deferred, target not safe: '+r.entity);
     } catch(err) {log('Group return pending: '+r.entity+' ('+err.message+')');}
   }
-  return {detach,restore,waiting:entry=>pending.has(entry),hasPending:()=>pending.size>0,
+  return {inspect,detach,restore,waiting:entry=>pending.has(entry),hasPending:()=>pending.size>0,
     async recover(){for(const r of [...pending.values()])await restore(r);}};
 }

@@ -1,11 +1,13 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { isSwitchId } from './membership.mjs';
 
 const page = readFileSync(new URL('./settings.html',import.meta.url));
 const valid = r => r && typeof r.id==='string' && /^(group|hub:[a-zA-Z0-9_-]{1,128})$/.test(r.id) &&
   typeof r.active==='boolean' && typeof r.name==='string' && r.name.length<=48 &&
-  !/[\x00-\x1f\x7f]/.test(r.name);
+  !/[\x00-\x1f\x7f]/.test(r.name) &&
+  (r.groupSwitch===undefined || r.id!=='group' && (r.groupSwitch===''||isSwitchId(r.groupSwitch)));
 
 // Separate Home Assistant ingress listener. Never expose the editor on the
 // audio port or trust a forwarded address supplied by a LAN client.
@@ -22,6 +24,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
   }
   const active=id=>rules.get(id)?.active!==false;
   const title=(id,defaultName)=>rules.get(id)?.name || defaultName;
+  const groupSwitch=entry=>rules.get('hub:'+entry)?.groupSwitch||'';
   function groupBlocked(state) {
     if (!active('group')) return true;
     if (![...rules.values()].some(r=>!r.active)) return false;
@@ -51,7 +54,8 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
     if(route!=='/settings')return reply(404,{error:'missing'});
     try {
       if(req.method==='GET'){
-        const rows=(await catalog()).map(row=>({...row,active:active(row.id),name:title(row.id,'')}));
+        const rows=(await catalog()).map(row=>({...row,active:active(row.id),name:title(row.id,''),
+          groupSwitch:row.id==='group'?undefined:rules.get(row.id)?.groupSwitch||''}));
         return reply(200,{revision,rows,busy:busy()});
       }
       if(req.method!=='POST' || req.headers['content-type']!=='application/json' ||
@@ -65,13 +69,21 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
       try {updates=JSON.parse(Buffer.concat(parts).toString('utf8'));} catch {return reply(400,{error:'invalid'});}
       if(!Array.isArray(updates)||!updates.length||!updates.every(valid)||
           new Set(updates.map(r=>r.id)).size!==updates.length)return reply(400,{error:'invalid'});
-      const ids=new Set((await catalog()).map(row=>row.id));
-      if(req.headers['x-m1s-revision']!==revision||updates.some(r=>!ids.has(r.id)))return reply(409,{error:'reload'});
+      const rows=new Map((await catalog()).map(row=>[row.id,row]));
+      if(req.headers['x-m1s-revision']!==revision||updates.some(r=>!rows.has(r.id)))return reply(409,{error:'reload'});
       if(busy())return reply(409,{error:'busy'});
       const next=new Map(rules);
-      for(const {id,name,active} of updates){
-        if(active&&!name.trim())next.delete(id);
-        else next.set(id,{id,name:name.trim(),active});
+      for(const {id,name,active,groupSwitch} of updates){
+        const row=rows.get(id);
+        const previous=rules.get(id)?.groupSwitch||'';
+        const chosen=groupSwitch??previous;
+        if(chosen!==previous){
+          if(row.returnPending)return reply(409,{error:'pending',id});
+          if(chosen && (!row.entity || !row.switches.some(s=>s.id===chosen&&s.available)))
+            return reply(400,{error:'switch',id});
+        }
+        if(active&&!name.trim()&&!chosen)next.delete(id);
+        else next.set(id,{id,name:name.trim(),active,...(chosen?{groupSwitch:chosen}:{})});
       }
       writeFileSync(path+'.new',JSON.stringify([...next.values()]),{mode:0o600});
       renameSync(path+'.new',path);
@@ -81,7 +93,7 @@ export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=
       return reply(200,{revision});
     } catch {return reply(503,{error:'unavailable'});}
   });
-  return {active,title,groupBlocked,
+  return {active,title,groupBlocked,groupSwitch,
     listen:()=>new Promise((resolve,reject)=>{
       server.once('error',reject);
       server.listen(port,bind,()=>resolve(server.address().port));

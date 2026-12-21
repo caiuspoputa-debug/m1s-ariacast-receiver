@@ -13,13 +13,21 @@ Development preview for Aqara M1S Zigbee Router integration 0.37.43 and its MP G
 
 Keep UDP 12888 and TCP 12889 inside the trusted LAN.
 
-## Names and exclusions
+## Names, exclusions and group switches
 
 Open the add-on web UI in Home Assistant. The editor uses [Supervisor ingress](https://contributors.home-assistant.io/apps/guides/ingress/) and is separate from the audio API. The MP badge identifies media players. Enter the desired name, or clear the field for the HA name. Save while no cast is connected, then refresh the Android list. A local alias already set in Android overrides the shared name until cleared on that device.
 
 Uncheck **Activ** to hide an individual and reject playback on it, even from a cached list. Preferences are stored in the add-on data directory by HA integration entry. The group stays in the center of the Android 0.3.7 selector. If the group is disabled or HA still selects a disabled member, the center shows **Grup inactiv** and the receiver refuses group playback. Changing the checkbox does not edit HA membership. An external membership change during a cast can race the periodic check. For a permanent exclusion from all group audio remove the hub from the HA group as well.
 
 Offline, unavailable and priority-sound destinations disappear from the Android list until available. For a temporary offline or priority state, the HA integration can play on its remaining eligible members and rejoin a recovered hub. The receiver checks the reported membership and refuses ambiguous states. Partial group volume applies only to verified active receivers, so the HA master level can differ from the app. A high master volume on a partial group prevents startup because lowering the master would also affect protected members.
+
+### Group switches
+
+In the add-on web UI, find the individual player and its **Comutator de grup** field. Leave it empty for automatic detection. A grey ID shows the detected switch. The group itself has no such field.
+
+To pick a switch manually, select it from the suggestions or type its full entity ID (for example **switch.grup_baie**), short ID (**grup_baie**) or exact, unique HA display name. Choose **Salvează** while no cast is connected. The mapping applies immediately and survives restarts. Clearing the field and saving restores automatic selection.
+
+Only group switches registered under the same Aqara M1S integration entry as the player are eligible. Automatic selection recognizes the standard entity ID or the original Include in M1S Media Group name with the speaker-multiple icon. A manually selected switch must still have a recognizable group ID, name or icon. A missing or reassigned manual ID blocks individual startup on a selected member until corrected. Check that the switch is enabled in HA and use **Reîncarcă** after changing HA entities. Saving the form never toggles a switch.
 
 ## M1S Cast destinations and volume
 
@@ -39,7 +47,7 @@ After the first PCM frame, the receiver checks whether the chosen individual pla
 
 The receiver records its own switch change in the add-on data directory. After Stop, disconnection or a confirmed end of playback in HA, it checks the switch timestamp, source, player and group before restoring membership. A manual switch change takes precedence. Recovery is deferred when a priority sound, missing diagnostics or an unavailable hub prevents a safe return. A new individual source keeps control. Check the log and HA membership if the switch was renamed, HA restarted mid-transfer or control of a switch could not be confirmed. Independent HA automations can also change the selection.
 
-When rapidly switching destinations, the receiver can recheck a recently stopped stream for up to 2.2 seconds while HA catches up. A ready target starts without a fixed pause. The receiver will not replace another sender's stream based on timing. An excluded player can only be confirmed outside the group with a matching URL, intent generation, active HA decoder connection and consistent membership diagnostics.
+When rapidly switching destinations, the receiver can recheck a recently stopped stream for up to 2.2 seconds while HA catches up. After removing a selected hub, the receiver verifies its switch and exclusion again after 300 ms before sending the play command. A hub already outside the group skips this delay. The receiver will not replace another sender's stream based on timing. An excluded player can only be confirmed outside the group with a matching URL, intent generation, active HA decoder connection and consistent membership diagnostics.
 
 M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and cannot authorize a volume reduction.
 

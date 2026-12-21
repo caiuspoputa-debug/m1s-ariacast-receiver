@@ -5,7 +5,7 @@ import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,unlinkSync,rmdirSync} from 'node:fs';
+import {mkdtempSync,unlinkSync,rmdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -20,7 +20,7 @@ async function until(check){
   for(let n=0;n<150;n++){if(await check())return;await sleep(20);}
   assert.fail('timeout');
 }
-async function scenario(label,run,overrides={},editor){
+async function scenario(label,run,overrides={},editor,switchId,membershipPath,setup){
   const members={A:{name:'One',host:'192.0.2.1',state:'waiting_for_sync'},B:{name:'Two',host:'192.0.2.2',state:'idle'}};
   const g={entity_id:group,state:'idle',attributes:{
     transport:'clocked_shared_pcm_timeline',resume_after_restart:false,source_rebuffering:false,
@@ -29,12 +29,13 @@ async function scenario(label,run,overrides={},editor){
     waiting_for_sync:['One@192.0.2.1'],member_diagnostics_by_entry_id:members}};
   const states={[a]:hub(a,.41),[b]:hub(b,.0285),[group]:g};
   const calls=[],hooks={},sockets=[];
-  const memberSwitch=groupSwitch(g,'A');
-  const receiver=createReceiver({...options,...overrides},{editor,log:()=>{},api:async(path,body)=>{
+  const memberSwitch=groupSwitch(g,'A',switchId);
+  setup?.(memberSwitch);
+  const receiver=createReceiver({...options,...overrides},{editor,membershipPath,log:()=>{},api:async(path,body)=>{
     if(path==='/template')return {[a]:'A',[b]:'B',[memberSwitch.id]:'A',...hooks.extraSwitches};
     if(path==='/states/'+memberSwitch.id)return structuredClone(memberSwitch.sw);
     if(path.startsWith('/services/switch/'))return memberSwitch.service(path,body);
-    if(path==='/states')return structuredClone(Object.values(states));
+    if(path==='/states')return structuredClone([...Object.values(states),memberSwitch.sw]);
     if(path.startsWith('/states/'))return structuredClone(states[path.slice(8)]);
     const service=path.split('/').pop(),entity=body.entity_id;
     calls.push([service,entity,body.volume_level]);
@@ -72,7 +73,7 @@ async function scenario(label,run,overrides={},editor){
     return {ws,send:()=>ws.send(Buffer.alloc(3840)),control};
   };
   try{
-    await run({calls,hooks,memberSwitch,preflight,connect,g,members,first:states[a],second:states[b],base,admin:'http://127.0.0.1:'+admin});
+    await run({calls,hooks,memberSwitch,preflight,connect,g,members,first:states[a],second:states[b],states,base,admin:'http://127.0.0.1:'+admin});
     console.log('PASS '+label);
   }finally{for(const socket of sockets)socket.terminate();await receiver.close();}
 }
@@ -269,7 +270,8 @@ await scenario('web settings require the ingress peer, regardless of forwarded h
 },lan,{...editor,peer:'172.30.32.2'});
 await scenario('web editor denies stale edits and protects disabled destinations against direct audio',async t=>{
   const page=await (await fetch(t.admin+'/')).text();
-  assert.match(page,/Nume Cast M1S/);
+  assert.match(page,/Playere M1S Cast/);
+  assert.match(page,/Comutator de grup/);
   new Function(page.split('<script>')[1].split('</script>')[0]);
   const data=await readSettings(t);
   assert.equal(data.rows.length,3);
@@ -309,7 +311,140 @@ await scenario('reenable a player without restarting, disable only the central g
   const c=await t.connect(group,'');const closed=once(c.ws,'close');c.send();await closed;
   assert.equal(t.calls.length,0);
 },lan,editor);
+unlinkSync(editor.path);
+const alias='switch.grup_baie',other='switch.grup_balcon';
+const leaseFile=join(dir,'detached.json');
+const mapping=(groupSwitch,id='hub:A')=>({id,active:true,name:'',groupSwitch});
+const rowA=data=>data.rows.find(r=>r.id==='hub:A');
+const renamed=sw=>{sw.sw.attributes.friendly_name='Baie în grup';};
+let recoveryLease;
+await scenario('auto resolves a renamed group switch, waits for slow HA and confirms again before play',async t=>{
+  t.first.attributes.volume_level=.02;
+  t.hooks.extraSwitches={[other]:'B','switch.siren':'A'};
+  t.states[other]={...t.memberSwitch.sw,entity_id:other};
+  t.states['switch.siren']={...t.memberSwitch.sw,entity_id:'switch.siren',attributes:{friendly_name:'Siren'}};
+  const data=await readSettings(t);
+  assert.equal(rowA(data).autoSwitch,alias);
+  assert.equal(rowA(data).groupSwitch,'');
+  assert.deepEqual(rowA(data).switches.map(s=>s.id),[alias]);
+  assert.equal(data.rows[0].switches,undefined);
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  let excludedAt;
+  t.memberSwitch.hooks.changed=on=>{
+    if(on)return;
+    const ga=t.g.attributes;
+    t.members.A.state='waiting_for_sync';
+    ga.selected_hubs.push('One@192.0.2.1');
+    setTimeout(()=>{
+      excludedAt=performance.now();
+      ga.selected_hubs=ga.selected_hubs.filter(x=>x!=='One@192.0.2.1');
+      t.members.A.state='excluded';
+    },420);
+  };
+  t.hooks.play=()=>assert.ok(performance.now()-excludedAt>=295);
+  c.send();
+  await until(async()=> (await c.control()).status==='active');
+  assert.deepEqual(t.calls,[['play_media',a,undefined]]);
+  recoveryLease=readFileSync(leaseFile,'utf8');
+  assert.equal(JSON.parse(recoveryLease)[0].id,alias);
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
+  assert.deepEqual(JSON.parse(readFileSync(leaseFile,'utf8')),[]);
+},lan,editor,alias,leaseFile);
+writeFileSync(leaseFile,recoveryLease);
+await scenario('restart restores verified renamed switch from saved receipt',async t=>{
+  assert.deepEqual(t.memberSwitch.calls,['turn_on']);
+  assert.equal(t.memberSwitch.sw.state,'on');
+  assert.deepEqual(JSON.parse(readFileSync(leaseFile,'utf8')),[]);
+},lan,editor,alias,leaseFile,sw=>sw.change(false));
+unlinkSync(leaseFile);
+await scenario('editor rejects an unrelated switch, a different hub and a mapping on the group row atomically',async t=>{
+  t.hooks.extraSwitches={[other]:'B','switch.siren':'A'};
+  t.states[other]={...t.memberSwitch.sw,entity_id:other};
+  t.states['switch.siren']={...t.memberSwitch.sw,entity_id:'switch.siren',attributes:{friendly_name:'Siren'}};
+  const data=await readSettings(t);
+  for(const id of [other,'switch.siren','switch.missing','switch.a/turn_off','light.other',null]){
+    const result=await save(t,data.revision,[{id:'hub:B',active:false,name:'Test'},mapping(id)]);
+    assert.equal(result.status,400);
+  }
+  assert.equal((await save(t,data.revision,[mapping(alias,'group')])).status,400);
+  assert.deepEqual(await readSettings(t),data);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.deepEqual(t.calls,[]);
+},lan,editor,alias);
+await scenario('explicit ID selects a renamed switch even after its display name changed',async t=>{
+  const data=await readSettings(t);
+  assert.equal(rowA(data).autoSwitch,'');
+  assert.deepEqual(await t.preflight(),{status:'target_unavailable',reason:'group_switch'});
+  assert.equal((await save(t,data.revision,[mapping(alias)])).status,200);
+  assert.equal(rowA(await readSettings(t)).groupSwitch,alias);
+  assert.equal((await t.preflight()).status,'available');
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.deepEqual(t.calls,[]);
+},lan,editor,alias,undefined,renamed);
+await scenario('manual mapping persists across restart and name-only edits, clear returns to auto',async t=>{
+  const data=await readSettings(t);
+  assert.equal(rowA(data).groupSwitch,alias);
+  assert.equal((await save(t,data.revision,[{id:'hub:A',name:'Baie',active:true}])).status,200);
+  const edited=await readSettings(t);
+  assert.equal(rowA(edited).groupSwitch,alias);
+  t.first.attributes.volume_level=.02;
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();c.send();
+  await until(async()=> (await c.control()).status==='active');
+  assert.equal((await save(t,edited.revision,[mapping('')])).status,409);
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.memberSwitch.calls,['turn_off','turn_on']);
+  assert.equal((await save(t,edited.revision,[mapping('')])).status,200);
+  assert.equal(rowA(await readSettings(t)).groupSwitch,'');
+  assert.equal((await t.preflight()).reason,'group_switch');
+},lan,editor,alias,undefined,renamed);
+await scenario('manual mapping can resolve ambiguity and never falls back to another switch',async t=>{
+  t.hooks.extraSwitches={[other]:'A'};
+  t.states[other]={...t.memberSwitch.sw,entity_id:other};
+  const data=await readSettings(t);
+  assert.equal(rowA(data).autoSwitch,'');
+  assert.equal((await t.preflight()).reason,'group_switch');
+  assert.equal((await save(t,data.revision,[mapping(alias)])).status,200);
+  assert.equal((await t.preflight()).status,'available');
+  t.hooks.extraSwitches[alias]='B';
+  const c=await t.connect(),closed=once(c.ws,'close');c.send();await closed;
+  assert.deepEqual(t.calls,[]);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+},lan,editor,alias);
+await scenario('missing assigned switch protects a selected hub while previously excluded player stays usable',async t=>{
+  t.hooks.extraSwitches={[alias]:'B'};
+  t.first.attributes.volume_level=.02;
+  assert.equal((await t.preflight()).reason,'group_switch');
+  t.memberSwitch.change(false);
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect();c.send();
+  await until(async()=> (await c.control()).status==='active');
+  assert.equal((await c.control({action:'stop'})).status,'stopped');
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.equal(t.memberSwitch.sw.state,'off');
+},lan,editor,alias);
 unlinkSync(editor.path);rmdirSync(dir);
+await scenario('a manual rejoin during the 300 ms confirmation cancels playback',async t=>{
+  t.first.attributes.volume_level=.02;
+  t.memberSwitch.hooks.changed=on=>{if(!on)setTimeout(()=>t.memberSwitch.change(true),120);};
+  assert.equal((await t.preflight()).status,'available');
+  const c=await t.connect(),closed=once(c.ws,'close');c.send();await closed;
+  assert.deepEqual(t.memberSwitch.calls,['turn_off']);
+  assert.equal(t.memberSwitch.sw.state,'on');
+  assert.deepEqual(t.calls,[]);
+},lan,undefined,'switch.grup_dormitor');
+await scenario('a manual off/on between preflight and audio invalidates the remembered gain offer',async t=>{
+  assert.equal((await t.preflight()).status,'available');
+  t.memberSwitch.change(false);
+  t.memberSwitch.change(true);
+  const c=await t.connect(),closed=once(c.ws,'close');c.send();await closed;
+  assert.deepEqual(t.calls,[]);
+  assert.deepEqual(t.memberSwitch.calls,[]);
+  assert.equal(t.first.attributes.volume_level,.41);
+},lan,undefined,'switch.grup_camera_de_oaspeti');
 for (const protection of ['offline','playing_sound']) {
   await scenario('LAN group skips '+protection+' and unselected alerts, including volume at 100%',async t=>{
     const ga=t.g.attributes, one=ga.selected_hubs[0], two=ga.selected_hubs[1];

@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 
 // Model the 0.37.43 "Include in M1S Media Group" switch. Selecting an idle
 // member suspends it until switch.turn_off releases the individual player.
-export function groupSwitch(g,entry) {
+export function groupSwitch(g,entry,id='switch.room_include_in_m1s_media_group') {
   const ga=g.attributes,member=ga.member_diagnostics_by_entry_id[entry];
   const target=member.name+'@'+member.host;
-  const id='switch.room_include_in_m1s_media_group';
-  const sw={entity_id:id,state:'on',last_changed:'before'};
+  const sw={entity_id:id,state:'on',last_changed:'before',attributes:{
+    friendly_name:member.name+' Include in M1S Media Group',icon:'mdi:speaker-multiple'}};
   const calls=[],hooks={};
   let revision=0;
   function change(on) {

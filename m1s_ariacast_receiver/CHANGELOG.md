@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.12
+
+- Add an optional group switch field for each individual hub in the M1S Cast web editor. The receiver can also detect renamed group switches using the M1S integration entry, original switch name and icon.
+- Check the assignment before startup volume changes. A missing, ambiguous or mismatched switch blocks individual playback on a selected member. A hub already outside MP Group stays outside.
+- Confirm exclusion twice, 300 ms apart, before starting the individual stream. Recheck ownership before restoring a renamed switch after Stop or recovery.
+
 ## 0.2.11
 
 - Temporarily remove every selected individual hub from MP Group before playback, including idle members. Wait for HA to confirm removal. A hub already outside the group receives no membership command.
