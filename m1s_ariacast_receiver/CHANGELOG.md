@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Use the existing M1S integration single-client Cast URL format to exclude ICY metadata probes.
+- Permit only FFmpeg's decoder to claim the unique audio stream.
+
 ## 0.1.3
 
 - Allow an explicitly confirmed replacement of an intact playing M1S group.

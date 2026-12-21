@@ -28,6 +28,11 @@ async function scenario(label, run) {
     calls.push(body);
     state = {state:'playing',attributes:{...free().attributes, resume_after_restart:true,
       media_intent_generation:5, media_content_id:body.media_content_id}};
+    const metadataProbe=await fetch(body.media_content_id, {
+      headers:{'User-Agent':'Python/3.14 aiohttp/3.13','Icy-MetaData':'1'}
+    });
+    assert.equal(metadataProbe.status,404);
+    await metadataProbe.text();
     decoder = spawn('ffmpeg',['-hide_banner','-loglevel','error','-i',body.media_content_id,
       '-ac','1','-ar','32000','-c:a','pcm_s32le','-f','s32le','pipe:1']);
     decoder.stdout.on('data',d => output.push(d));
@@ -83,7 +88,7 @@ await scenario('request to replace current group requires explicit approval and 
   await sleep(400);
   assert.equal(t.calls.length,1);
   assert.equal(t.calls[0].entity_id,options.target_entity);
-  assert.match(t.calls[0].media_content_id,/\/audio\/.+\.mka$/);
+  assert.match(t.calls[0].media_content_id,/\/audio\/ariacast\/[^/]+\/[0-9]+$/);
   const duplicate=new WebSocket('ws://127.0.0.1:'+t.tcp+'/audio',
     {headers:{'X-M1S-Takeover':permission.token}});
   const [,r]=await once(duplicate,'unexpected-response');

@@ -117,7 +117,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     }
     if (!s.muxer || !graceful) s.response?.destroy();
     if (session === s) session = null;
-    log('Session ended: ' + reason + (lock ? ' (receiver locked until addon restart)' : ''));
+    log('Session ended: ' + reason + (lock ? ' (receiver locked until addon restart)' : '') +
+      '; PCM frames received=' + s.count);
   }
 
   async function start(s) {
@@ -218,6 +219,13 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     const s = session;
     if (s && current(s) && s.requested && req.method === 'GET' &&
         req.url === s.path && !s.muxer && [host, '127.0.0.1'].includes(peer(req))) {
+      // The integration may probe ICY metadata separately. Only its FFmpeg
+      // decoder can claim the single-use PCM stream, never an HTTP metadata probe.
+      if (!/^Lavf\//i.test(String(req.headers['user-agent'] ?? ''))) {
+        log('Ignored non-FFmpeg audio URL probe');
+        return res.writeHead(404).end();
+      }
+      log('HA FFmpeg attached to audio stream');
       s.response = res;
       res.writeHead(200, { 'Content-Type': 'audio/x-matroska', 'Cache-Control': 'no-store' });
       const muxer = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'warning',
@@ -278,7 +286,9 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         }
         return;
       }
-      const path = '/audio/' + randomUUID() + '.mka';
+      // Match the integration's existing single-client Cast URL exclusion
+      // (/audio/<receiver>/<token>/<sequence>), without changing the container.
+      const path = '/audio/ariacast/' + randomUUID() + '/' + Date.now();
       const s = { ip, path, url: 'http://' + host + ':' + http.address().port + path,
         authority, channels: new Set([ws]), queue: [], queueLimit: MAX_START_PENDING,
         count: 0, closed: false, lastFrame: Date.now() };
