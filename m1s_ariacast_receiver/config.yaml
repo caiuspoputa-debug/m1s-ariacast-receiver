@@ -1,0 +1,24 @@
+name: "M1S AriaCast Receiver"
+version: "0.1.0"
+slug: "m1s_ariacast_receiver"
+description: "Independent experimental AriaCast PCM receiver for M1S Media Group"
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: manual
+init: false
+host_network: true
+homeassistant_api: true
+options:
+  target_entity: "media_player.m1s_media_group"
+  receiver_name: "M1S AriaCast"
+  stream_host: ""
+  sender_ip: ""
+  max_start_volume: 0.03
+schema:
+  target_entity: str
+  receiver_name: str
+  stream_host: str
+  sender_ip: str
+  max_start_volume: float(0,0.10)
