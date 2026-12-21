@@ -1,0 +1,90 @@
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+
+const page = readFileSync(new URL('./settings.html',import.meta.url));
+const valid = r => r && typeof r.id==='string' && /^(group|hub:[a-zA-Z0-9_-]{1,128})$/.test(r.id) &&
+  typeof r.active==='boolean' && typeof r.name==='string' && r.name.length<=48 &&
+  !/[\x00-\x1f\x7f]/.test(r.name);
+
+// Separate Home Assistant ingress listener. Never expose the editor on the
+// audio port or trust a forwarded address supplied by a LAN client.
+export function createSettings({path,bind='172.30.32.1',peer='172.30.32.2',port=12890},
+  {catalog,busy,invalidate}) {
+  let revision=randomUUID(), rules=new Map();
+  try {
+    const saved=JSON.parse(readFileSync(path,'utf8'));
+    if (!Array.isArray(saved) || !saved.every(valid) ||
+        new Set(saved.map(r=>r.id)).size!==saved.length) throw Error('Invalid M1S settings');
+    rules=new Map(saved.map(r=>[r.id,r]));
+  } catch (error) {
+    if(error.code!=='ENOENT')throw error;
+  }
+  const active=id=>rules.get(id)?.active!==false;
+  const title=(id,defaultName)=>rules.get(id)?.name || defaultName;
+  function groupBlocked(state) {
+    if (!active('group')) return true;
+    if (![...rules.values()].some(r=>!r.active)) return false;
+    const a=state.attributes??{};
+    const members=Object.entries(a.member_diagnostics_by_entry_id??{});
+    if (!Array.isArray(a.selected_hubs)) return true;
+    return a.selected_hubs.some(label=>{
+      const match=members.filter(([,m])=>m?.name && m.host && m.name+'@'+m.host===label);
+      return match.length!==1 || !active('hub:'+match[0][0]);
+    });
+  }
+  const server=createServer(async (req,res)=>{
+    const reply=(code,data)=>{
+      res.writeHead(code,{'Content-Type':'application/json; charset=utf-8'});
+      res.end(JSON.stringify(data));
+    };
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.setHeader('Referrer-Policy','no-referrer');
+    if(req.socket.remoteAddress!==peer)return reply(403,{error:'ingress'});
+    const route=req.url.split('?')[0];
+    if(req.method==='GET' && route==='/'){
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8',
+        'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"});
+      return res.end(page);
+    }
+    if(route!=='/settings')return reply(404,{error:'missing'});
+    try {
+      if(req.method==='GET'){
+        const rows=(await catalog()).map(row=>({...row,active:active(row.id),name:title(row.id,'')}));
+        return reply(200,{revision,rows,busy:busy()});
+      }
+      if(req.method!=='POST' || req.headers['content-type']!=='application/json' ||
+         req.headers['x-m1s-revision']!==revision)return reply(409,{error:'reload'});
+      const parts=[];let size=0;
+      for await(const part of req){
+        if((size+=part.length)>65536)return reply(413,{error:'size'});
+        parts.push(part);
+      }
+      let updates;
+      try {updates=JSON.parse(Buffer.concat(parts).toString('utf8'));} catch {return reply(400,{error:'invalid'});}
+      if(!Array.isArray(updates)||!updates.length||!updates.every(valid)||
+          new Set(updates.map(r=>r.id)).size!==updates.length)return reply(400,{error:'invalid'});
+      const ids=new Set((await catalog()).map(row=>row.id));
+      if(req.headers['x-m1s-revision']!==revision||updates.some(r=>!ids.has(r.id)))return reply(409,{error:'reload'});
+      if(busy())return reply(409,{error:'busy'});
+      const next=new Map(rules);
+      for(const {id,name,active} of updates){
+        if(active&&!name.trim())next.delete(id);
+        else next.set(id,{id,name:name.trim(),active});
+      }
+      writeFileSync(path+'.new',JSON.stringify([...next.values()]),{mode:0o600});
+      renameSync(path+'.new',path);
+      rules=next;
+      revision=randomUUID();
+      invalidate();
+      return reply(200,{revision});
+    } catch {return reply(503,{error:'unavailable'});}
+  });
+  return {active,title,groupBlocked,
+    listen:()=>new Promise((resolve,reject)=>{
+      server.once('error',reject);
+      server.listen(port,bind,()=>resolve(server.address().port));
+    }),
+    close:()=>{server.closeAllConnections();server.close();}};
+}

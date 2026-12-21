@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.9
+
+- Manage M1S names and the Active checkbox from the Home Assistant ingress page. Save settings by integration entry and enforce exclusions for both the player list and playback, including old clients.
+- Keep HA membership unchanged. Block a group containing a manually disabled hub. Allow a healthy subset when HA confirms temporary offline or priority audio states. Scope partial group gain to active receivers.
+- Wait briefly for HA ownership diagnostics and require a new availability check after a failed start. Never retry playback automatically or stop a different source.
+- Add opt-in safe startup for M1S Cast phones on a trusted LAN. The control maximum remains independent of the startup ceiling.
+
 ## 0.2.8
 
 - Start the same free player again after exiting M1S Cast, even if its remembered volume exceeds the startup cap. Require the configured sender, a fresh matching preflight, incoming PCM and a verified volume reduction before playback.

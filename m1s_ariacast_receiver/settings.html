@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ro">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nume Cast M1S</title>
+<style>
+:root{color-scheme:light dark;--bg:#f7f7f8;--card:#fff;--line:#dedfe2;--ink:#17263a;--sub:#576980;--accent:#116d56;--notice:#8b4e0a;--fill:#f1f2f4}
+@media(prefers-color-scheme:dark){:root{--bg:#15191e;--card:#20262e;--ink:#f4f6fb;--line:#38404b;--sub:#acb8ca;--fill:#292f39;--notice:#ffc576;--accent:#76dbc1}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{width:min(980px,94%);margin:24px auto 0}
+h1{font-size:27px;font-weight:600;letter-spacing:-.7px;margin:0}
+p{color:var(--sub);margin:5px 0 19px}
+#rows{background:var(--card);border-radius:11px;border:1px solid var(--line);overflow:hidden}
+.row{display:grid;grid-template-columns:minmax(0, .9fr) minmax(0, 1fr) 80px;gap:22px;align-items:center;padding:16px 20px}
+.row+.row{border-top:1px solid var(--line)}
+.row:has(input:not(:checked)[type=checkbox]){background:var(--fill)}
+b,code,small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+b{font-weight:600}code,small{font-size:13px;color:var(--sub);margin-top:3px}small{font-weight:500}
+.field{display:flex;align-items:center;background:var(--fill);border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.field:focus-within{outline:2px solid var(--accent)}
+.field span{font-weight:650;padding:0 12px}
+input,button{font:inherit;color:inherit}
+input[type=text]{min-width:0;width:100%;padding:11px;border:0;border-left:1px solid var(--line);background:var(--card);outline:none}
+.check{display:flex;align-items:center;gap:7px;cursor:pointer;min-height:44px;font-weight:500}
+input[type=checkbox]{width:21px;height:21px;margin:0;accent-color:#14785a;cursor:pointer}
+footer{position:sticky;bottom:0;background:var(--bg);padding:13px 0 16px}
+.actions{display:flex;justify-content:flex-end;align-items:center;gap:10px}
+button{border:1px solid var(--line);border-radius:8px;padding:10px 18px;font-weight:600;background:var(--card);cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+#save{background:#116d56;color:white;border:1px solid #116d56}
+#note{margin-right:auto;color:var(--accent);font-size:14px}
+#warning,#note.error{color:var(--notice)}
+#warning:not(:empty){margin-bottom:10px;font-size:14px}
+@media(max-width:680px){
+main{margin-top:14px}h1{font-size:24px}p{font-size:14px}
+.row{grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:14px}
+.field{grid-row:2;grid-column:1/-1}.check{grid-row:1;grid-column:2}
+.actions{flex-wrap:wrap}#note:not(:empty){width:100%}footer{padding-bottom:max(12px,env(safe-area-inset-bottom))}
+}
+</style>
+<main>
+<h1>Nume Cast M1S</h1>
+<p>Scrie numele afișat în M1S Cast. Debifează „Activ” ca să ascunzi un player și să blochezi redarea către el pe toate telefoanele.</p>
+<div id="rows"></div>
+<footer>
+<div id="warning" role="alert"></div>
+<div class="actions">
+<span id="note" role="status">Se citesc playerele…</span>
+<button id="reload" type="button">Reîncarcă</button>
+<button id="save" type="button" disabled>Salvează</button>
+</div>
+</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+let revision,fields=[],pending=false;
+const node=(tag,text,cls)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(cls)n.className=cls;return n};
+const note=(text,error=false)=>{el('note').textContent=text;el('note').className=error?'error':''};
+const changes=()=>fields.filter(({row,input,check})=>input.value.trim()!==row.name || check.checked!==row.active);
+function render(){
+  const blocked=fields.filter(f=>f.row.selected&&!f.check.checked).map(f=>f.row.label);
+  el('warning').textContent=blocked.length&&fields[0].check.checked?
+    'Grupul nu poate porni cât timp include un hub debifat. Verifică selecția din HA pentru '+blocked.join(', ')+'.':'';
+  el('save').disabled=pending||!changes().length;
+  el('reload').disabled=pending;
+  for(const f of fields){f.input.disabled=pending;f.check.disabled=pending}
+}
+function display(row){
+  const line=node('div','','row'),info=node('div');
+  const id=node('code',row.entity||row.host);id.title=id.textContent;
+  info.append(node('b',row.label),id,node('small',row.status+(row.selected?' · în grup':'')));
+  const field=node('label','','field'),input=node('input');input.type='text';input.maxLength=48;
+  input.placeholder=row.label;input.value=row.name;input.setAttribute('aria-label','Nume pentru '+row.label);
+  field.append(node('span','MP'),input);
+  const toggle=node('label','','check'),check=node('input');check.type='checkbox';check.checked=row.active;
+  check.setAttribute('aria-label',row.label+' activ');toggle.append(check,'Activ');
+  line.append(info,field,toggle);el('rows').append(line);
+  fields.push({row,input,check});
+  input.oninput=check.onchange=()=>{note(changes().length?'Modificări nesalvate':'');render()};
+}
+async function load(){
+  if(changes().length&&!confirm('Renunți la modificările nesalvate?'))return;
+  pending=true;render();
+  try{
+    const response=await fetch('./settings',{cache:'no-store'});
+    if(!response.ok)throw Error();
+    const data=await response.json();revision=data.revision;
+    fields=[];el('rows').replaceChildren();data.rows.forEach(display);
+    note(data.busy?'Poți salva după ce se termină transmisia.':'');
+  }catch{note('Nu am putut citi playerele din HA. Reîncarcă pagina.',true)}
+  finally{pending=false;render()}
+}
+el('reload').onclick=load;
+el('save').onclick=async()=>{
+  const edited=changes();
+  if(pending||!edited.length)return;
+  pending=true;render();note('Se salvează…');
+  try{
+    const response=await fetch('./settings',{method:'POST',headers:{'Content-Type':'application/json','X-M1S-Revision':revision},
+      body:JSON.stringify(edited.map(f=>({id:f.row.id,name:f.input.value.trim(),active:f.check.checked})))});
+    const result=await response.json();
+    if(result.error==='busy')return note('Oprește transmisia Cast înainte de salvare.',true);
+    if(result.error==='reload')return note('Lista s-a schimbat. Reîncarcă pagina.',true);
+    if(!response.ok)throw Error();
+    revision=result.revision;
+    for(const f of edited){f.row.name=f.input.value=f.input.value.trim();f.row.active=f.check.checked}
+    note('Salvat. Actualizează lista din M1S Cast.');
+  }catch{note('Salvarea nu a fost confirmată. Reîncarcă pagina.',true)}
+  finally{pending=false;render()}
+};
+load();
+</script>
+</html>

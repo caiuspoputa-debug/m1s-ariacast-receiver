@@ -1,5 +1,5 @@
 name: "M1S AriaCast Receiver"
-version: "0.2.8"
+version: "0.2.9"
 slug: "m1s_ariacast_receiver"
 description: "Independent experimental AriaCast PCM receiver for M1S Media Group"
 arch:
@@ -10,6 +10,11 @@ boot: manual
 init: false
 host_network: true
 homeassistant_api: true
+ingress: true
+ingress_port: 12890
+panel_icon: mdi:speaker-multiple
+panel_title: M1S Cast
+panel_admin: true
 options:
   target_entity: "media_player.m1s_media_group"
   receiver_name: "M1S AriaCast"
@@ -17,6 +22,7 @@ options:
   sender_ip: ""
   max_start_volume: 0.03
   allow_takeover: true
+  allow_lan_safe_start: false
   max_control_volume: 0.10
 schema:
   target_entity: str
@@ -25,4 +31,5 @@ schema:
   sender_ip: str
   max_start_volume: float(0,0.10)
   allow_takeover: bool
+  allow_lan_safe_start: bool
   max_control_volume: float(0,1)

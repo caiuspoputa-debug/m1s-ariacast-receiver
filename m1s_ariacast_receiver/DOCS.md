@@ -13,13 +13,21 @@ Development preview for Aqara M1S Zigbee Router integration 0.37.43 and its MP G
 
 Keep UDP 12888 and TCP 12889 inside the trusted LAN.
 
+## Names and exclusions
+
+Open the add-on web UI in Home Assistant. The editor uses [Supervisor ingress](https://contributors.home-assistant.io/apps/guides/ingress/) and is separate from the audio API. The MP badge identifies media players. Enter the desired name, or clear the field for the HA name. Save while no cast is connected, then refresh the Android list. A local alias already set in Android overrides the shared name until cleared on that device.
+
+Uncheck **Activ** to hide an individual and reject playback on it, even from a cached list. Preferences are stored in the add-on data directory by HA integration entry. The group stays in the center of the Android 0.3.7 selector. If the group is disabled or HA still selects a disabled member, the center shows **Grup inactiv** and the receiver refuses group playback. HA does not offer a per-stream exclusion. The receiver never edits membership. An external membership change during a cast can race the periodic check. For a permanent exclusion from all group audio remove the hub from the HA group as well.
+
+Offline, unavailable and priority-sound destinations disappear from the Android list until available. For a temporary offline or priority state, the HA integration can play on its remaining eligible members and rejoin a recovered hub. The receiver checks the reported membership and refuses ambiguous states. Partial group volume applies only to verified active receivers, so the HA master level can differ from the app. A high master volume on a partial group prevents startup because lowering the master would also affect protected members.
+
 ## M1S Cast destinations and volume
 
 Use the player selector in M1S Cast to choose MP Group or one individual M1S speaker. The receiver discovers members from the integration registration and the group diagnostics. For a selected member of a playing group, explicit approval allows the integration to detach only that member and retain the other group receivers. For the selected individual already playing another source, approval is bound to that individual source. Other sources and priority audio remain protected. The group destination follows the original group checks.
 
 Volume controls apply to the currently owned cast destination. The default control maximum is 10% (max_control_volume=0.10). This configurable ceiling is independent of max_start_volume. Use the Android slider while a cast owns its destination.
 
-With sender_ip configured, M1S Cast 0.3.6 can restart a free player even if its remembered volume is above max_start_volume. The receiver only lowers volume after a matching availability check and the first audio frame. It rechecks the source, intent, player identity and volume before making changes and confirms the result before playback. The lower volume remains in HA. An unconfirmed change cancels startup.
+With sender_ip configured, M1S Cast 0.3.6 or newer can restart a free player even if its remembered volume is above max_start_volume. To allow this on a trusted local /24 with sender_ip empty, enable allow_lan_safe_start. Any permitted client can start a free destination and adjust its own session up to the configured ceiling. Device identifiers correlate requests and do not authenticate users. Source takeover always requires a pinned sender. The receiver only lowers volume after a matching sender address, device ID, availability check and first audio frame. It rechecks the source, intent, player identity and volume before making changes and confirms the result before playback. The lower volume remains in HA. An unconfirmed change cancels startup.
 
 When starting a free group, the receiver also checks the selected individual levels. If the group level is safe, only the louder members are capped. If the group level is too high, the new group level cannot exceed the quietest selected member. A zero level can therefore start the group silently. These adjustments never apply to a live external source.
 
@@ -27,11 +35,11 @@ M1S Cast saves and sets only Android STREAM_MUSIC to zero when it detects captur
 
 ## Conflict protection
 
-M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and existing lock protection.
+M1S Cast can query /availability before Android capture. Busy and unavailable groups are refused without issuing a media service command. Raw AriaCast audio sessions still undergo the two checks and cannot authorize a volume reduction.
 
 With allow_takeover enabled and an explicit sender_ip, M1S Cast 0.1.2 offers an authorization dialog for a healthy playing group. The authorization expires after 90 seconds, is single use, and is bound to the exact source, media intent generation, selected members and sender IP. The app must present it on the audio connection. Only after PCM arrives and fresh HA checks confirm the same group source will the receiver call play_media. The existing integration performs the group source transition. Individual playback, priority sounds, missing members and excessive volume remain protected. Canceling leaves the current source playing.
 
-Two successive HA checks precede playback. The receiver checks the current URL and intent generation while streaming. Loss of ownership during monitoring closes the stream and locks the receiver until it is restarted.
+Two successive HA checks precede playback. The receiver waits briefly for the player and its group diagnostics to agree. Loss of ownership closes the stream. After a cooldown a new availability check is required. Only the exact URL and intent generation can authorize controls.
 
 An explicit stop, sender disconnect or timeout releases playback only after ownership checks. A failed, expired AriaCast stream can be recovered on a fresh play request. HA state checks and service calls are separate requests, so simultaneous external commands can race. Metadata POST is accepted without changing the HA title.
 
