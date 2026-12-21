@@ -196,7 +196,7 @@ export function createReceiver(options, { api, log = console.log } = {}) {
     const a=state.attributes ?? {};
     return state.state === 'buffering' && a.transport === 'clocked_shared_pcm_timeline' &&
       a.last_failure === 'group has no aligned receiver after prefill' &&
-      Number.isInteger(a.watchdog_restart_attempts) && a.watchdog_restart_attempts > 0 &&
+      Number.isInteger(a.watchdog_restart_attempts) && a.watchdog_restart_attempts >= 0 &&
       a.stream_sequence === 0 && a.source_rebuffering === false &&
       ['active_hubs','ready_hubs','individual_hubs','priority_sound_hubs','offline_hubs']
         .every(key=>Array.isArray(a[key]) && !a[key].length) &&

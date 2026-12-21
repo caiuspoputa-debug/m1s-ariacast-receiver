@@ -210,7 +210,7 @@ function expiredGroup(t){
   t.g.attributes.member_diagnostics_by_entry_id.b.state='waiting_for_sync';
 }
 await scenario('recover expired group after Android update',async t=>{
-  expiredGroup(t);
+  expiredGroup(t);t.g.attributes.watchdog_restart_attempts=0;
   const old=t.g.attributes.media_content_id;
   assert.equal((await t.request('/availability?target='+group)).status,'available');
   assert.equal(t.calls.length,0);

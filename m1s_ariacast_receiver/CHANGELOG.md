@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.6
+
+- Recover the verified expired AriaCast group after Home Assistant resets its watchdog attempt counter to zero. All source, membership and safety checks remain required.
+
 ## 0.2.5
 
 - Release a confirmed owned source on sender disconnect after fresh ownership checks. Recover the failed, empty AriaCast group after a disconnected sender, including a request for an individual member. Preserve protections for all other sources.
