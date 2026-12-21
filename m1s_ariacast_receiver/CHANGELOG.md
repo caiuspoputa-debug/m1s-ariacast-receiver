@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Report live group membership from the verified router diagnostics in the player list for the Gold Edition connection lines.
+
 ## 0.2.2
 
 - Recover an expired single-use AriaCast source after sender disconnect when Home Assistant reports buffering and source_unavailable. Revalidate the exact source and intent generation before starting playback.

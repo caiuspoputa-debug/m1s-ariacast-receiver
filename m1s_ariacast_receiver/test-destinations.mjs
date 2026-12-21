@@ -78,6 +78,9 @@ await scenario('player discovery excludes coordinator and only lists real media 
   const result=await t.request('/players');
   assert.equal(result.code,200);
   assert.deepEqual(result.players.map(p=>p.entity),[group,individual]);
+  assert.equal(result.players[1].in_active_group,true);
+  t.g.attributes.member_diagnostics_by_entry_id.a.state="playing_individual";
+  assert.equal((await t.request("/players")).players[1].in_active_group,false);
   assert.equal((await t.request('/availability?target=media_player.coordinator')).code,503);
   assert.equal(t.calls.length,0);
 });

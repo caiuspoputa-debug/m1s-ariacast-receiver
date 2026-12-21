@@ -298,7 +298,8 @@ export function createReceiver(options, { api, log = console.log } = {}) {
         const state = byId.get(entity);
         if (entity !== groupTarget && validEntity(entity) && state && individualContract(state) &&
             group.attributes.member_diagnostics_by_entry_id?.[entry])
-          individuals.push(player(state));
+          individuals.push({...player(state),in_active_group:group.state === "playing" &&
+            group.attributes.member_diagnostics_by_entry_id[entry].state === "playing_group"});
       }
       individuals.sort((a,b)=>a.name.localeCompare(b.name));
       return json(res,200,{players:[player(group),...individuals]});
